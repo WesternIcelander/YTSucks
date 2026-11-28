@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YTSucks</title>
+<style>
+  :root {
+    --bg: #f6f6f4; --card: #fff; --text: #1b1b1b; --muted: #6b6b6b;
+    --border: #e2e2de; --accent: #d62b2b; --accent-text: #fff; --ok: #1e8e3e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #111; --card: #1b1b1b; --text: #eee; --muted: #9a9a9a;
+            --border: #2e2e2e; --accent: #e5483f; --ok: #4cc26b; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 16px/1.45 system-ui, -apple-system, sans-serif; }
+  main { max-width: 640px; margin: 0 auto; padding: 48px 16px; }
+  h1 { font-size: 28px; margin: 0 0 4px; letter-spacing: -0.02em; }
+  p.sub { margin: 0 0 24px; color: var(--muted); }
+  .card { background: var(--card); border: 1px solid var(--border);
+          border-radius: 12px; padding: 16px; }
+  form { display: flex; gap: 8px; flex-wrap: wrap; }
+  input, select, button { font: inherit; border-radius: 8px; padding: 10px 12px;
+          border: 1px solid var(--border); background: var(--bg); color: var(--text); }
+  input[name=url] { flex: 1 1 260px; min-width: 0; }
+  button { background: var(--accent); color: var(--accent-text); border: 0;
+           font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  #jobs { margin-top: 16px; display: grid; gap: 8px; }
+  .job .title { font-weight: 600; overflow-wrap: anywhere; }
+  .job .meta { color: var(--muted); font-size: 14px; }
+  .bar { height: 6px; background: var(--border); border-radius: 3px; margin: 8px 0 4px; overflow: hidden; }
+  .bar > div { height: 100%; background: var(--accent); width: 0; transition: width .3s; }
+  .job.done .bar > div { background: var(--ok); }
+  .err { color: var(--accent); white-space: pre-wrap; font-size: 14px; }
+  a.dl { color: var(--ok); font-weight: 600; }
+  details { margin-top: 24px; color: var(--muted); font-size: 14px; }
+  details input { width: 100%; margin-top: 8px; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>YTSucks</h1>
+  <p class="sub">Paste a YouTube link, get an MP4.</p>
+
+  <div class="card">
+    <form id="f">
+      <input name="url" type="url" placeholder="https://youtu.be/…" required autofocus>
+      <select name="quality">
+        <option value="360">360p</option>
+        <option value="720">720p</option>
+        <option value="1080" selected>1080p</option>
+        <option value="1440">1440p</option>
+        <option value="2160">4K</option>
+        <option value="best">Best</option>
+      </select>
+      <button>Download</button>
+    </form>
+  </div>
+
+  <div id="jobs"></div>
+
+  <details>
+    <summary>Settings &amp; status</summary>
+    <label>API token<input id="token" type="password" autocomplete="off"></label>
+    <pre id="status">Loading…</pre>
+  </details>
+</main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const store = {
+  get(k) { try { return localStorage.getItem(k) || ""; } catch { return ""; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch {} },
+};
+const tokenInput = $("#token");
+tokenInput.value = store.get("token");
+tokenInput.addEventListener("change", () => store.set("token", tokenInput.value.trim()));
+const auth = () => ({ Authorization: "Bearer " + tokenInput.value.trim() });
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, { ...opts, headers: { ...auth(), "Content-Type": "application/json", ...(opts.headers || {}) } });
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.detail || r.statusText);
+  return body;
+}
+
+function render(el, j) {
+  el.className = "card job " + j.status;
+  const label = { queued: "Queued", downloading: `Downloading ${j.progress}%`,
+                  processing: "Merging into MP4…", done: "Ready", error: "Failed" }[j.status];
+  el.innerHTML = `
+    <div class="title"></div>
+    <div class="bar"><div style="width:${j.status === "done" ? 100 : j.progress}%"></div></div>
+    <div class="meta">${label} · ${j.quality === "best" ? "best" : j.quality + "p"}</div>`;
+  el.querySelector(".title").textContent = j.title || j.url;
+  if (j.status === "error") {
+    const e = document.createElement("div"); e.className = "err"; e.textContent = j.error;
+    el.append(e);
+  }
+  if (j.status === "done") {
+    const a = document.createElement("a");
+    a.className = "dl"; a.textContent = "Save MP4"; a.href = "#";
+    a.onclick = async (ev) => {
+      ev.preventDefault();
+      // Use a token query param so the browser handles the download natively.
+      location.href = `${j.file_url}?token=${encodeURIComponent(tokenInput.value.trim())}`;
+    };
+    el.querySelector(".meta").append(" · ", a);
+  }
+}
+
+async function track(id, el) {
+  while (true) {
+    let j;
+    try { j = await api(`/api/jobs/${id}`); }
+    catch (e) { render(el, { status: "error", error: e.message, url: "", quality: "", progress: 0 }); return; }
+    render(el, j);
+    if (j.status === "done") { el.querySelector("a.dl").click(); return; }
+    if (j.status === "error") return;
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+}
+
+$("#f").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const fd = new FormData(ev.target);
+  const el = document.createElement("div");
+  $("#jobs").prepend(el);
+  try {
+    const j = await api("/api/jobs", { method: "POST",
+      body: JSON.stringify({ url: fd.get("url"), quality: fd.get("quality") }) });
+    ev.target.url.value = "";
+    track(j.id, el);
+  } catch (e) {
+    render(el, { status: "error", error: e.message, url: fd.get("url"), quality: fd.get("quality"), progress: 0 });
+  }
+});
+
+fetch("/api/status").then((r) => r.json())
+  .then((s) => { $("#status").textContent = JSON.stringify(s, null, 2); })
+  .catch(() => { $("#status").textContent = "Status unavailable"; });
+
+// Allow sharing straight into the page: /?url=https://youtu.be/...
+const shared = new URLSearchParams(location.search).get("url");
+if (shared) { $("#f").url.value = shared; $("#f").requestSubmit(); }
+</script>
+</body>
+</html>

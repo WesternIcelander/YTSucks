@@ -1,0 +1,17 @@
+# Optional convenience wrapper; the image runs fine with plain `docker run`.
+services:
+  ytsucks:
+    build: .
+    image: ytsucks
+    container_name: ytsucks
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8080}:8080"
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ytsucks-data:/data
+
+volumes:
+  ytsucks-data:
