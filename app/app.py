@@ -49,6 +49,7 @@ class Job:
     url: str
     quality: str
     key: str
+    preferav1: bool = False
     video_id: str | None = None
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     status: str = "queued"  # queued | downloading | processing | done | error
@@ -66,6 +67,7 @@ class Job:
             "video_id": self.video_id,
             "url": self.url,
             "quality": self.quality,
+            "preferav1": self.preferav1,
             "status": self.status,
             "progress": round(self.progress, 1),
             "title": self.title,
@@ -76,7 +78,7 @@ class Job:
 
 
 jobs: dict[str, Job] = {}
-latest_by_key: dict[str, str] = {}  # "<videoid>_<quality>" -> most recent job id
+latest_by_key: dict[str, str] = {}  # "<videoid>_<quality>[_av1]" -> most recent job id
 slots: asyncio.Semaphore          # downloads
 lookup_slots: asyncio.Semaphore   # info + search, so they never wait behind downloads
 runtime: Runtime
@@ -115,7 +117,13 @@ def safe_filename(title: str | None, fallback: str) -> str:
 
 def download_args(job: Job) -> list[str]:
     q = job.quality
-    sort = "res,vcodec:h264,acodec:m4a" if q == "best" else f"res:{q},vcodec:h264,acodec:m4a"
+    # Never re-encoded: the chosen streams are only remuxed into MP4. Default
+    # prefers H.264 (plays everywhere; YouTube has it up to 1080p). preferav1
+    # prefers AV1, then VP9, which is about half the size at 4K but needs a
+    # newer decoder.
+    vcodec = "av01" if job.preferav1 else "h264"
+    sort = f"res,vcodec:{vcodec},acodec:m4a" if q == "best" else \
+        f"res:{q},vcodec:{vcodec},acodec:m4a"
     return [
         "--no-playlist",
         "--newline",
@@ -124,7 +132,7 @@ def download_args(job: Job) -> list[str]:
         "-S", sort,
         "--merge-output-format", "mp4",
         "--remux-video", "mp4",
-        "-o", str(DOWNLOAD_DIR / f"%(id)s_{q}.%(ext)s"),
+        "-o", str(DOWNLOAD_DIR / f"%(id)s_{q}{'_av1' if job.preferav1 else ''}.%(ext)s"),
         "--progress-template",
         "download:PROG %(progress.downloaded_bytes)s %(progress.total_bytes)s "
         "%(progress.total_bytes_estimate)s",
@@ -202,7 +210,8 @@ def resolve_url(url: str | None, vid: str | None) -> str:
     raise HTTPException(400, "Pass url or vid")
 
 
-def normalize(url: str, quality: str | None) -> tuple[str, str, str]:
+def normalize(url: str, quality: str | None,
+              preferav1: bool = False) -> tuple[str, str, str]:
     """Validate input and return (url, quality, cache key)."""
     url = url.strip()
     quality = (quality or DEFAULT_QUALITY).lower().removesuffix("p")
@@ -211,7 +220,7 @@ def normalize(url: str, quality: str | None) -> tuple[str, str, str]:
     if quality not in QUALITIES:
         raise HTTPException(400, f"quality must be one of {sorted(QUALITIES)}")
     m = VIDEO_ID_RE.search(url)
-    key = f"{m.group(1) if m else url}_{quality}"
+    key = f"{m.group(1) if m else url}_{quality}{'_av1' if preferav1 else ''}"
     return url, quality, key
 
 
@@ -220,11 +229,11 @@ def video_id_of(url: str) -> str | None:
     return m.group(1) if m else None
 
 
-def find_job(url: str, quality: str | None) -> Job | None:
+def find_job(url: str, quality: str | None, preferav1: bool = False) -> Job | None:
     """The usable job for this video+quality: in progress, finished with the file
     still on disk, or the last failure. Also adopts finished files left over from
     before a restart."""
-    url, quality, key = normalize(url, quality)
+    url, quality, key = normalize(url, quality, preferav1)
     job = jobs.get(latest_by_key.get(key, ""))
     if job and (job.status != "done" or (job.file and job.file.exists())):
         return job
@@ -234,7 +243,8 @@ def find_job(url: str, quality: str | None) -> Job | None:
             title = json.loads(on_disk.with_suffix(".json").read_text()).get("title")
         except (OSError, ValueError):
             title = None
-        job = Job(url=url, quality=quality, key=key, status="done", progress=100,
+        job = Job(url=url, quality=quality, key=key, preferav1=preferav1,
+                  status="done", progress=100,
                   file=on_disk, title=title, video_id=video_id_of(url))
         job.done.set()
         jobs[job.id] = job
@@ -243,13 +253,14 @@ def find_job(url: str, quality: str | None) -> Job | None:
     return None
 
 
-def new_job(url: str, quality: str | None) -> Job:
+def new_job(url: str, quality: str | None, preferav1: bool = False) -> Job:
     """Start a download, or reuse one that is running or already finished."""
-    existing = find_job(url, quality)
+    existing = find_job(url, quality, preferav1)
     if existing and existing.status != "error":
         return existing
-    url, quality, key = normalize(url, quality)
-    job = Job(url=url, quality=quality, key=key, video_id=video_id_of(url))
+    url, quality, key = normalize(url, quality, preferav1)
+    job = Job(url=url, quality=quality, key=key, preferav1=preferav1,
+              video_id=video_id_of(url))
     jobs[job.id] = job
     latest_by_key[key] = job.id
     spawn(run_job(job))
@@ -277,6 +288,7 @@ class JobRequest(BaseModel):
     url: str | None = None
     vid: str | None = None
     quality: str | None = None
+    preferav1: bool = False
 
 
 @app.get("/", include_in_schema=False)
@@ -292,7 +304,7 @@ async def healthz():
 @app.post("/api/jobs")
 async def create_job(body: JobRequest, request: Request):
     check_auth(request)
-    return new_job(resolve_url(body.url, body.vid), body.quality).public()
+    return new_job(resolve_url(body.url, body.vid), body.quality, body.preferav1).public()
 
 
 @app.get("/api/jobs/{job_id}")
@@ -313,8 +325,8 @@ async def get_job_file(job_id: str, request: Request):
 
 @app.get("/api/video")
 async def video_status(request: Request, url: str | None = None, vid: str | None = None,
-                       quality: str | None = None, download: bool = False,
-                       stream: bool = False):
+                       quality: str | None = None, preferav1: bool = False,
+                       download: bool = False, stream: bool = False):
     """Status of a video at a given quality.
 
     - download=true: start the download if it isn't done or already running.
@@ -326,13 +338,13 @@ async def video_status(request: Request, url: str | None = None, vid: str | None
     """
     check_auth(request)
     url = resolve_url(url, vid)
-    job = new_job(url, quality) if download else find_job(url, quality)
-    _, q, _ = normalize(url, quality)
+    job = new_job(url, quality, preferav1) if download else find_job(url, quality, preferav1)
+    _, q, _ = normalize(url, quality, preferav1)
 
     def snapshot() -> dict:
         if job is None:
             return {"id": None, "video_id": video_id_of(url), "url": url,
-                    "quality": q, "status": "not_downloaded",
+                    "quality": q, "preferav1": preferav1, "status": "not_downloaded",
                     "progress": 0, "title": None, "error": None, "file_url": None}
         return job.public()
 
@@ -363,11 +375,11 @@ async def video_status(request: Request, url: str | None = None, vid: str | None
 
 @app.get("/download")
 async def download(request: Request, url: str | None = None, vid: str | None = None,
-                   quality: str | None = None):
+                   quality: str | None = None, preferav1: bool = False):
     """One-shot: blocks until the MP4 is ready, then returns it. Handy for
     curl and iOS Shortcuts."""
     check_auth(request)
-    job = new_job(resolve_url(url, vid), quality)
+    job = new_job(resolve_url(url, vid), quality, preferav1)
     await job.done.wait()
     return serve(job)
 

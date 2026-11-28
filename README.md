@@ -154,13 +154,20 @@ Anywhere a `url` is accepted (query string or JSON body), you can pass the
   says where to get the MP4. Responses include `video_id`. Their `id` field
   is the job ID.
 - `GET /api/jobs/{id}/file` serves the MP4, named after the video title.
-- `POST /api/jobs` with `{"vid"|"url", "quality"}` and `GET /api/jobs/{id}`
+- `POST /api/jobs` with `{"vid"|"url", "quality", "preferav1"}` and `GET /api/jobs/{id}`
   manage jobs.
 - `GET /download?vid=…` waits for the download, then returns the MP4 directly
   (for iOS Shortcuts and simple scripts).
 
 `quality` can be `360`, `720`, `1080` (default), `1440`, `2160` or `best`.
 H.264/AAC is preferred. Failed jobs include an `error_type` (see below).
+
+YouTube only has H.264 up to 1080p, so above that you get VP9 (in an MP4).
+`preferav1=1` (on every download endpoint) prefers AV1 instead, falling
+back to VP9 when a video has no AV1 stream, at any quality. AV1 files are
+much smaller (about half the size of VP9 at 4K), but older devices, and Apple
+devices before M3/A17 Pro, may not play them smoothly. Nothing is ever
+re-encoded. With and without the flag are cached as separate files.
 
 ```bash
 curl -N -H "Authorization: Bearer $TOKEN" \
