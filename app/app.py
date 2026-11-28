@@ -16,6 +16,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
+import access as access_list
 from cookies import CookieJar
 from runtime import Runtime
 
@@ -24,7 +25,6 @@ log = logging.getLogger("uvicorn.error")
 DATA = Path(os.environ.get("DATA_DIR", "/data"))
 DOWNLOAD_DIR = DATA / "downloads"
 STATE_DIR = DATA / "state"
-API_TOKEN = os.environ.get("API_TOKEN", "")
 RETENTION_HOURS = float(os.environ.get("RETENTION_HOURS", "24"))
 MAX_CONCURRENT = int(os.environ.get("MAX_CONCURRENT", "2"))
 LOOKUP_CONCURRENCY = int(os.environ.get("LOOKUP_CONCURRENCY", "4"))
@@ -80,6 +80,7 @@ latest_by_key: dict[str, str] = {}  # "<videoid>_<quality>" -> most recent job i
 slots: asyncio.Semaphore          # downloads
 lookup_slots: asyncio.Semaphore   # info + search, so they never wait behind downloads
 runtime: Runtime
+access: access_list.AccessList
 background: set[asyncio.Task] = set()
 
 
@@ -93,12 +94,14 @@ def spawn(coro) -> None:
 
 
 def check_auth(request: Request) -> None:
-    if not API_TOKEN:
-        return
+    """Allowed IP ranges need no token; everyone else needs a valid one.
+    See access.py and /data/config/access.txt."""
+    ip = access.client_ip(request.client.host if request.client else None,
+                          request.headers.get("x-forwarded-for"))
     header = request.headers.get("authorization", "")
-    token = header[7:] if header.lower().startswith("bearer ") else ""
+    token = header[7:].strip() if header.lower().startswith("bearer ") else ""
     token = token or request.query_params.get("token", "")
-    if token != API_TOKEN:
+    if not access.allows(ip, token):
         raise HTTPException(401, "Missing or wrong token")
 
 
@@ -687,7 +690,8 @@ async def cleanup_loop() -> None:
 
 @app.on_event("startup")
 async def startup() -> None:
-    global slots, lookup_slots, runtime
+    global slots, lookup_slots, runtime, access
+    access = access_list.from_env()
     slots = asyncio.Semaphore(MAX_CONCURRENT)
     lookup_slots = asyncio.Semaphore(LOOKUP_CONCURRENCY)
     DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)

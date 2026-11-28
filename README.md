@@ -21,6 +21,8 @@ docker inspect ytsucks --format '{{range .Config.Env}}{{println .}}{{end}}' | gr
 Or copy `.env.example` to `.env`, edit it, and run `docker compose up -d --build`.
 
 Open `http://server:8080` and paste the token under **Settings & status**.
+Callers on your LAN can skip the token if you allow their IP range (see
+[Access control](#access-control)).
 
 ## What's inside
 
@@ -82,6 +84,48 @@ last result (`updated`, `up_to_date`, `rejected` or `failing`).
   container. If the Python version changes, older toolchains on `/data` stop
   being used, and the new image's own toolchain takes over.
 
+## Access control
+
+Put an access list in the volume at `/data/config/access.txt` (or point
+`ACCESS_FILE` somewhere else). Each line has one entry, and `#` starts a comment:
+
+```
+token  3f9c0d5e…          # TogetherTunes
+token  a71b22c9…          # iPhone shortcut
+allow  192.168.1.0/24     # home LAN: no token needed
+allow  2001:db8:1234::/48
+proxy  172.18.0.2         # reverse proxy whose X-Forwarded-For is trusted
+```
+
+- **`allow <ip or CIDR>`**: callers in these ranges don't need a token.
+- **`token <value>`**: anyone else must send one of these tokens, as
+  `Authorization: Bearer <token>` or `?token=<token>`. `API_TOKEN`, if set,
+  counts as one more token.
+- **`proxy <ip or CIDR>`**: `X-Forwarded-For` is only read when the
+  connection comes from one of these. The caller is the rightmost address in
+  it that isn't itself a listed proxy. Anything a client wrote into the header
+  is further left and ignored, so the header can't be used to fake an allowed IP.
+- **`proxy *`** trusts `X-Forwarded-For` from **any** peer, and the caller is
+  its rightmost entry. Use this only when nothing but your reverse proxy can
+  reach the port, for example when it's published as
+  `-p 127.0.0.1:8080:8080` with Caddy or nginx on the same host. If the port is
+  reachable from elsewhere, anyone could claim an allowed IP.
+
+Changes take effect immediately, with no restart needed. If no tokens and no
+ranges are configured at all, the API is open. If the file exists but can't be
+read, only `API_TOKEN` is accepted until it's fixed. `/`, `/healthz` and
+`/api/status` never need a token. Token values are never logged.
+
+**Which IP does the app see?** On Linux, Docker usually keeps the client's real
+address for published ports. Connections handled by Docker's userland proxy
+(for example from the host itself, or over IPv6 on some setups) appear to come
+from the bridge gateway, such as `172.17.0.1`. With Docker Desktop (Mac or
+Windows), every connection appears to come from `192.168.65.1`. **Don't
+`allow` a gateway address**, because that can let everyone in. To see what the
+app sees, check the client address in the container log
+(`docker logs ytsucks | grep 'GET /'`). If you need the real addresses, use
+`network_mode: host` or a reverse proxy listed as `proxy`.
+
 ## Cookies
 
 If `/data/config/cookies.txt` exists, every yt-dlp run gets a **private copy**
@@ -96,7 +140,8 @@ logged.
 ## API
 
 Every endpoint except `/`, `/healthz` and `/api/status` needs
-`Authorization: Bearer <token>` or `?token=<token>`.
+`Authorization: Bearer <token>` or `?token=<token>`, unless the caller's IP is
+in an `allow` range (see [Access control](#access-control)).
 
 Anywhere a `url` is accepted (query string or JSON body), you can pass the
 11-character video ID as `vid` instead, for example `?vid=aqz-KE-bpKQ`.
@@ -199,7 +244,7 @@ from downloads (`MAX_CONCURRENT`), so they never wait behind a long download.
 
 ## Configuration
 
-Settings are environment variables (see `.env.example`): `API_TOKEN`, `TZ`,
+Settings are environment variables (see `.env.example`): `API_TOKEN`, `ACCESS_FILE`, `TZ`,
 `UPDATE_HOUR`, `YTDLP_CHANNEL`, `RETENTION_HOURS`, `MAX_CONCURRENT`,
 `DEFAULT_QUALITY`, `YTDLP_PROXY`, `FFMPEG_MAX_AGE_DAYS`, `LOOKUP_CONCURRENCY`,
 `LOOKUP_CACHE_SECONDS` and `LOOKUP_TIMEOUT`.

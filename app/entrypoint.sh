@@ -21,4 +21,6 @@ conf=/etc/yt-dlp.conf
 echo "[entrypoint] yt-dlp config:"
 sed 's/--proxy .*/--proxy <redacted>/' "$conf"
 
-exec uvicorn app:app --host 0.0.0.0 --port 8080 --proxy-headers --forwarded-allow-ips='*'
+# No --proxy-headers: X-Forwarded-For is only trusted from proxies listed
+# in the access file (see access.py), so clients can't spoof their IP.
+exec uvicorn app:app --host 0.0.0.0 --port 8080 --no-proxy-headers
