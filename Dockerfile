@@ -27,6 +27,9 @@ COPY app /app
 RUN chmod +x /app/entrypoint.sh
 WORKDIR /app
 
+# World-writable (sticky) so a new volume works when run as any user,
+# e.g. docker run -u 1000:1000. Docker copies these permissions into it.
+RUN mkdir -p /data && chmod 1777 /data
 VOLUME /data
 EXPOSE 8080
 HEALTHCHECK --interval=1m --timeout=5s --start-period=30s \

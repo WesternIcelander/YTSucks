@@ -24,6 +24,21 @@ Open `http://server:8080` and paste the token under **Settings & status**.
 Callers on your LAN can skip the token if you allow their IP range (see
 [Access control](#access-control)).
 
+### Running as a non-root user
+
+Add `-u 1000:1000` (or `user: "1000:1000"` in `compose.yml`). Everything the
+container writes, including its yt-dlp config and caches, lives in `/data`, so
+that's the only thing the user needs to be able to write. A new named volume
+works as is. For a bind mount (`-v /srv/ytsucks:/data`), make the directory
+owned by that user. A volume that an earlier run created as root has to be
+handed over once:
+
+```bash
+docker run --rm -v ytsucks-data:/data busybox chown -R 1000:1000 /data
+```
+
+If `/data` isn't writable, the container exits with a message that says so.
+
 ## What's inside
 
 ```

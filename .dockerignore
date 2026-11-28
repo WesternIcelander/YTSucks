@@ -2,3 +2,10 @@ __pycache__/
 *.pyc
 .env
 data/
+
+# Image exports (docker save) kept next to the repo
+*.tar
+*.tgz
+*.txz
+*.tar.gz
+*.tar.xz

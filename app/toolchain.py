@@ -131,7 +131,10 @@ class Toolchain:
 
     def ytdlp(self, port: int) -> list[str]:
         """Start of a yt-dlp command line wired to this toolchain's provider."""
-        return [str(self.bin / "yt-dlp"), "--extractor-args",
+        conf = os.environ.get("YTDLP_CONFIG")  # written by entrypoint.sh
+        return [str(self.bin / "yt-dlp"),
+                *(["--config-locations", conf] if conf else []),
+                "--extractor-args",
                 f"youtubepot-bgutilhttp:base_url=http://127.0.0.1:{port}"]
 
     def provider_cmd(self, port: int) -> list[str]:
