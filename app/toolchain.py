@@ -241,6 +241,26 @@ def ensure_ffmpeg(current_build: str | None, root: Path, log=_print, force=False
     return build
 
 
+def make_readable(top: Path) -> None:
+    """Give group and others read (and search/execute where the owner has it)
+    on everything under top. npm tarballs keep their own modes, and some ship
+    files as 0604: unreadable when the container runs as `-u 1000`, which
+    puts the process in group root (gid 0) and so gets no access."""
+    def fix(p: str, extra: int) -> None:
+        mode = os.lstat(p).st_mode
+        want = mode | extra | (0o011 if mode & 0o100 else 0)
+        if want != mode:
+            os.chmod(p, want & 0o7777)
+    fix(str(top), 0o044)
+    for dirpath, dirnames, filenames in os.walk(top):
+        for n in dirnames:
+            fix(os.path.join(dirpath, n), 0o044)
+        for n in filenames:
+            p = os.path.join(dirpath, n)
+            if not os.path.islink(p):
+                fix(p, 0o044)
+
+
 def ensure_provider(ver: str, deno_ver: str, deno: Path, root: Path, log=_print) -> Path:
     """The bgutil server at `ver`, with deps installed by that exact Deno."""
     name = f"{ver}-deno{deno_ver}"
@@ -263,6 +283,7 @@ def ensure_provider(ver: str, deno_ver: str, deno: Path, root: Path, log=_print)
     try:
         sh([deno, "install"], cwd=d, env=env, log=log)
         sh([deno, "cache", "src/main.ts"], cwd=d, env=env, log=log)
+        make_readable(d)
     except Exception:
         shutil.rmtree(d, ignore_errors=True)
         raise
@@ -417,4 +438,5 @@ def selftest(tc: Toolchain, port: int, log=_print, extra_args: list[str] = ()) -
 
 if __name__ == "__main__" and sys.argv[1:] == ["bake"]:
     tc = build(BAKED_ROOT, "baked", None, force_ffmpeg=True)
+    make_readable(BAKED_ROOT)  # the image may run as any uid/gid
     print(f"baked {tc}")
