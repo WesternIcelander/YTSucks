@@ -25,6 +25,9 @@ log = logging.getLogger("uvicorn.error")
 
 PORTS = range(4416, 4432)
 STREAM_LIMIT = 64 * 1024 * 1024  # yt-dlp -J prints the whole info dict as one line
+# Only sites yt-dlp has a dedicated extractor for. The generic extractor
+# (which scrapes any web page for media) is never used.
+YTDLP_POLICY = ("--use-extractors", "default,-generic")
 
 
 class Provider:
@@ -147,7 +150,7 @@ class Runtime:
             call = await asyncio.to_thread(self.cookies.open)
             try:
                 proc = await asyncio.create_subprocess_exec(
-                    *tc.ytdlp(port), *(call.args if call else []), *args,
+                    *tc.ytdlp(port), *YTDLP_POLICY, *(call.args if call else []), *args,
                     env=tc.env(), stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT, limit=STREAM_LIMIT)
                 try:

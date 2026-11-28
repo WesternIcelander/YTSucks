@@ -1,7 +1,7 @@
 # YTSucks
 
 Paste a video link (YouTube, or any of the
-[~1,800 sites yt-dlp supports](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md)),
+[~1,800 sites yt-dlp has an extractor for](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md)),
 get an MP4. The API, yt-dlp, ffmpeg and the bgutil PO
 token provider all run in one Docker image, and the image keeps them up to date
 itself. There's no sidecar, no compose stack and no host cron job.
@@ -160,7 +160,10 @@ Every endpoint except `/`, `/healthz` and `/api/status` needs
 `Authorization: Bearer <token>` or `?token=<token>`, unless the caller's IP is
 in an `allow` range (see [Access control](#access-control)).
 
-`url` can be a link to any site yt-dlp supports. For YouTube, you can pass the
+`url` can be a link to any site yt-dlp has a dedicated extractor for. yt-dlp's
+generic extractor, which scrapes arbitrary web pages for media, is disabled:
+other links (including direct links to media files) are refused right away
+with `error_type` `unsupported` (HTTP 422), without fetching anything. For YouTube, you can pass the
 11-character video ID as `vid` instead, for example `?vid=aqz-KE-bpKQ`.
 
 ### Which video a link is
@@ -178,14 +181,14 @@ video (`youtu.be/…`, `youtube.com/watch?v=…&t=30`, `x.com/…/status/…` an
 `twitter.com/…/status/…`, `player.vimeo.com/video/…` and `vimeo.com/…`) share
 one download. YTSucks reads the ID from the link itself where it can, without
 any network access. Some links don't contain one: short links such as
-`vm.tiktok.com/…`, sites that use names (SoundCloud), and pages handled by
-yt-dlp's generic extractor. For those the fields can be `null` until the video
+`vm.tiktok.com/…` and sites that use names (SoundCloud). For those the fields can be `null` until the video
 has been fetched once (by a download or `/api/info`); after that the link is
 remembered. `canonical_url` for sites other than YouTube is likewise only known
 once fetched.
 
 Links that point at a private, loopback or link-local address are refused,
-because yt-dlp's generic extractor would fetch them from inside your network.
+because a few extractors accept any host (self-hosted PeerTube, for example)
+and would fetch them from inside your network.
 Set `ALLOW_PRIVATE_URLS=1` to allow them. (Only the link itself is checked, not
 where the site redirects.) A link that is only a playlist or channel gives
 its first video.
@@ -282,7 +285,7 @@ this HTTP status:
 
 | `error_type` | HTTP | Meaning |
 |---|---|---|
-| `unsupported` | 422 | yt-dlp doesn't recognise the link |
+| `unsupported` | 422 | no yt-dlp extractor for this site (the generic one is disabled) |
 | `unavailable` | 404 | removed, nonexistent, blocked, members-only, DRM-protected |
 | `private` | 404 | private video |
 | `age_restricted` | 403 | needs an age-verified account (cookies) |

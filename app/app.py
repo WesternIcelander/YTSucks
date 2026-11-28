@@ -41,13 +41,23 @@ YOUTUBE_RE = re.compile(
 )
 VIDEO_ID_FULL_RE = re.compile(r"[A-Za-z0-9_-]{11}")
 VIDEO_ID_RE = re.compile(r"(?:[?&]v=|youtu\.be/|/shorts/|/embed/|/live/|/v/)([A-Za-z0-9_-]{11})")
-# Off by default: yt-dlp's generic extractor will fetch any URL it is given,
-# so without this check an API caller could make the server probe your LAN.
+# Off by default. Defence in depth: the generic extractor is disabled, but
+# some extractors accept any host (e.g. self-hosted PeerTube instances), so
+# without this check an API caller could make the server probe your LAN.
 ALLOW_PRIVATE_URLS = os.environ.get("ALLOW_PRIVATE_URLS", "").lower() in ("1", "true", "yes")
 ACTIVE = ("queued", "downloading", "processing")
 HERE = Path(__file__).parent
 
 app = FastAPI(title="YTSucks")
+
+
+class Unsupported(Exception):
+    """A link no dedicated yt-dlp extractor handles."""
+
+
+@app.exception_handler(Unsupported)
+async def unsupported_handler(request, exc: Unsupported):
+    return JSONResponse({"error_type": "unsupported", "error": str(exc)}, status_code=422)
 
 
 @dataclass
@@ -174,6 +184,13 @@ async def identify(url: str) -> Identity:
     return known or ident
 
 
+def require_supported(url: str, ident: "Identity") -> None:
+    """Only links a site-specific extractor handles; no generic page scraping."""
+    if ident.extractor == "Generic":
+        raise Unsupported(f"Unsupported URL: {url} (no yt-dlp extractor for this site; "
+                          "see https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md)")
+
+
 async def check_destination(url: str) -> None:
     """Refuse URLs pointing at loopback, private or link-local addresses."""
     try:
@@ -244,7 +261,9 @@ async def target(url: str, quality: str | None, preferav1: bool = False) -> Targ
     if quality not in QUALITIES:
         raise HTTPException(400, f"quality must be one of {sorted(QUALITIES)}")
     await check_destination(url)
-    return Target(url, quality, preferav1, await identify(url))
+    ident = await identify(url)
+    require_supported(url, ident)
+    return Target(url, quality, preferav1, ident)
 
 
 # ----------------------------------------------------------------- download
@@ -803,6 +822,7 @@ async def info(request: Request, url: str | None = None, vid: str | None = None,
     url = resolve_url(url, vid)
     await check_destination(url)
     ident = await identify(url)
+    require_supported(url, ident)
 
     async def work(on_stage):
         # A link that is only a playlist/channel: describe its first video.
