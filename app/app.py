@@ -478,6 +478,10 @@ def info_shape(d: dict) -> dict:
         "artists": d.get("artists"),
         "album": d.get("album"),
         "release_year": d.get("release_year"),
+        # Episode metadata (videos YouTube lists as part of a show); null if absent.
+        "series": d.get("series"),
+        "season_number": d.get("season_number"),
+        "episode_number": d.get("episode_number"),
         "webpage_url": d.get("webpage_url") or (
             f"https://www.youtube.com/watch?v={d['id']}" if d.get("id") else None),
     }

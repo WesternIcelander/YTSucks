@@ -180,12 +180,14 @@ Returns metadata without downloading anything (`yt-dlp -J`):
  "description": "…", "upload_date": "20141110", "width": 3840, "height": 2160,
  "view_count": 23600443, "age_limit": 0, "availability": "public",
  "track": null, "artist": null, "artists": null, "album": null, "release_year": null,
+ "series": null, "season_number": null, "episode_number": null,
  "webpage_url": "https://www.youtube.com/watch?v=aqz-KE-bpKQ", "cached": false}
 ```
 
 `track`, `artist`, `artists` (a list), `album` and `release_year` are filled in
 for music uploads (YouTube Music and auto-generated "Topic" channels), and
-`null` otherwise.
+`null` otherwise. Likewise `series`, `season_number` and `episode_number` are
+set only for videos YouTube lists as episodes of a show.
 
 `live_status` is `not_live`, `is_live`, `is_upcoming`, `was_live` or
 `post_live`. Upcoming streams and premieres still return their metadata.
