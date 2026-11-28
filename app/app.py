@@ -2,34 +2,34 @@
 
 import asyncio
 import datetime as dt
-import importlib.metadata
 import json
 import logging
 import os
 import re
-import sys
 import time
-import urllib.request
 import uuid
 from urllib.parse import quote
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
+
+from cookies import CookieJar
+from runtime import Runtime
 
 log = logging.getLogger("uvicorn.error")
 
 DATA = Path(os.environ.get("DATA_DIR", "/data"))
 DOWNLOAD_DIR = DATA / "downloads"
 STATE_DIR = DATA / "state"
-POT_URL = "http://127.0.0.1:4416"
-PROVIDER_CURRENT = Path("/opt/ytsucks/provider/current")
-PROVIDER_PID_FILE = Path("/run/pot-provider.pid")
 API_TOKEN = os.environ.get("API_TOKEN", "")
 RETENTION_HOURS = float(os.environ.get("RETENTION_HOURS", "24"))
 MAX_CONCURRENT = int(os.environ.get("MAX_CONCURRENT", "2"))
+LOOKUP_CONCURRENCY = int(os.environ.get("LOOKUP_CONCURRENCY", "4"))
+LOOKUP_CACHE_SECONDS = float(os.environ.get("LOOKUP_CACHE_SECONDS", "300"))
+LOOKUP_TIMEOUT = float(os.environ.get("LOOKUP_TIMEOUT", "90"))
 UPDATE_HOUR = int(os.environ.get("UPDATE_HOUR", "4"))
 DEFAULT_QUALITY = os.environ.get("DEFAULT_QUALITY", "1080")
 QUALITIES = {"360", "720", "1080", "1440", "2160", "best"}
@@ -56,6 +56,7 @@ class Job:
     title: str | None = None
     file: Path | None = None
     error: str | None = None
+    error_type: str | None = None
     created: float = field(default_factory=time.time)
     done: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -69,14 +70,16 @@ class Job:
             "progress": round(self.progress, 1),
             "title": self.title,
             "error": self.error,
+            "error_type": self.error_type,
             "file_url": f"/api/jobs/{self.id}/file" if self.status == "done" else None,
         }
 
 
 jobs: dict[str, Job] = {}
 latest_by_key: dict[str, str] = {}  # "<videoid>_<quality>" -> most recent job id
-slots: asyncio.Semaphore
-update_lock: asyncio.Lock
+slots: asyncio.Semaphore          # downloads
+lookup_slots: asyncio.Semaphore   # info + search, so they never wait behind downloads
+runtime: Runtime
 background: set[asyncio.Task] = set()
 
 
@@ -107,11 +110,10 @@ def safe_filename(title: str | None, fallback: str) -> str:
     return (name[:150] or fallback) + ".mp4"
 
 
-def build_cmd(job: Job) -> list[str]:
+def download_args(job: Job) -> list[str]:
     q = job.quality
     sort = "res,vcodec:h264,acodec:m4a" if q == "best" else f"res:{q},vcodec:h264,acodec:m4a"
     return [
-        "yt-dlp",
         "--no-playlist",
         "--newline",
         "--progress",
@@ -140,13 +142,8 @@ def _num(s: str) -> float | None:
 async def run_job(job: Job) -> None:
     tail: list[str] = []
     try:
-        async with slots:
+        async with slots, runtime.ytdlp(*download_args(job)) as proc:
             job.status = "downloading"
-            proc = await asyncio.create_subprocess_exec(
-                *build_cmd(job),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-            )
             phase, last_bytes = 0, 0.0
             assert proc.stdout
             async for raw in proc.stdout:
@@ -180,9 +177,10 @@ async def run_job(job: Job) -> None:
             job.file.with_suffix(".json").write_text(json.dumps({"title": job.title}))
         else:
             errors = [l for l in tail if "ERROR" in l] or tail[-3:] or [f"yt-dlp exited {rc}"]
-            raise RuntimeError("\n".join(errors))
+            raise YtdlpError("\n".join(errors))
     except Exception as e:  # noqa: BLE001
         job.status, job.error = "error", str(e)
+        job.error_type = classify_error(str(e))
         log.warning("job %s failed: %s", job.id, e)
     finally:
         job.done.set()
@@ -374,115 +372,292 @@ async def download(request: Request, url: str | None = None, vid: str | None = N
 @app.post("/api/update")
 async def trigger_update(request: Request):
     check_auth(request)
-    if update_lock.locked():
+    if runtime.update_lock.locked():
         return {"started": False, "reason": "update already running"}
-    spawn(run_update())
+    spawn(runtime.update())
     return {"started": True}
-
-
-async def _cmd_output(*cmd: str) -> str | None:
-    try:
-        p = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-        out, _ = await asyncio.wait_for(p.communicate(), 10)
-        return out.decode().strip().splitlines()[0] if out else None
-    except Exception:  # noqa: BLE001
-        return None
-
-
-def _pkg(name: str) -> str | None:
-    try:
-        return importlib.metadata.version(name)
-    except importlib.metadata.PackageNotFoundError:
-        return None
-
-
-def _ping_provider() -> dict:
-    try:
-        with urllib.request.urlopen(f"{POT_URL}/ping", timeout=5) as r:
-            body = r.read().decode()
-        try:
-            return {"reachable": True, **json.loads(body)}
-        except ValueError:
-            return {"reachable": True, "response": body[:200]}
-    except Exception as e:  # noqa: BLE001
-        return {"reachable": False, "error": str(e)}
 
 
 @app.get("/api/status")
 async def status():
     last = STATE_DIR / "update.json"
+    summary = json.loads(last.read_text()) if last.exists() else None
     return {
-        "yt_dlp": await _cmd_output("yt-dlp", "--version"),
-        "yt_dlp_ejs": _pkg("yt-dlp-ejs"),
-        "pot_plugin": _pkg("bgutil-ytdlp-pot-provider"),
-        "pot_provider": await asyncio.to_thread(_ping_provider),
-        "deno": await _cmd_output("deno", "--version"),
-        "ffmpeg": await _cmd_output("ffmpeg", "-version"),
-        "ffmpeg_build": Path("/opt/ytsucks/ffmpeg/current").resolve().name,
-        "updating": update_lock.locked(),
-        "last_update": json.loads(last.read_text()) if last.exists() else None,
-        "active_jobs": sum(j.status in ("queued", "downloading", "processing")
-                           for j in jobs.values()),
+        **runtime.status(),
+        "last_update": {k: summary[k] for k in ("time", "result")} if summary else None,
+        "active_jobs": sum(j.status in ACTIVE for j in jobs.values()),
     }
+
+
+@app.get("/api/status/update-log")
+async def update_log(request: Request):
+    check_auth(request)
+    last = STATE_DIR / "update.json"
+    return json.loads(last.read_text()) if last.exists() else None
+
+
+# ----------------------------------------------------------- info & search
+
+
+class YtdlpError(Exception):
+    pass
+
+
+# Checked in order; first match wins. Matched against yt-dlp's ERROR lines.
+ERROR_PATTERNS = [
+    ("age_restricted", re.compile(r"confirm your age|age[- ]restricted|inappropriate for some users", re.I)),
+    ("sign_in_required", re.compile(r"sign in to confirm|not a bot|sign in to|login required|cookies.*(needed|required)", re.I)),
+    ("private", re.compile(r"private video|video is private", re.I)),
+    ("unavailable", re.compile(r"unavailable|has been removed|no longer available|does not exist|"
+                               r"terminated|copyright|members[- ]only|join this channel|"
+                               r"not available in your country|blocked it", re.I)),
+    ("network", re.compile(r"unable to download|timed out|connection|network is unreachable|"
+                           r"name resolution|getaddrinfo|http error 5\d\d|ssl|"
+                           r"temporary failure|remote end closed", re.I)),
+]
+UPCOMING_RE = re.compile(r"live event will begin|premieres? in|will begin in|"
+                         r"scheduled|has not started|starts in|upcoming", re.I)
+ERROR_STATUS = {"unavailable": 404, "private": 404, "age_restricted": 403,
+                "sign_in_required": 403, "network": 502, "other": 502}
+
+
+def classify_error(message: str) -> str:
+    for kind, pattern in ERROR_PATTERNS:
+        if pattern.search(message):
+            return kind
+    return "other"
+
+
+def error_body(e: Exception) -> dict:
+    msg = str(e) or type(e).__name__
+    return {"error_type": classify_error(msg), "error": msg}
+
+
+def thumbnail_of(d: dict) -> str | None:
+    if d.get("thumbnail"):
+        return d["thumbnail"]
+    thumbs = [t for t in d.get("thumbnails") or [] if t.get("url")]
+    if not thumbs:
+        return None
+    return max(thumbs, key=lambda t: (t.get("width") or 0) * (t.get("height") or 0)
+               or t.get("preference") or 0)["url"]
+
+
+def live_status_of(d: dict) -> str | None:
+    s = d.get("live_status")
+    if s is None and d.get("is_live") is True:
+        return "is_live"
+    if s is None and d.get("duration"):
+        return "not_live"  # flat search results omit it for ordinary videos
+    return s
+
+
+def info_shape(d: dict) -> dict:
+    return {
+        "id": d.get("id"),
+        "title": d.get("title"),
+        "channel": d.get("channel"),
+        "channel_id": d.get("channel_id"),
+        "uploader": d.get("uploader"),
+        "duration": d.get("duration"),
+        "live_status": live_status_of(d),
+        "thumbnail": thumbnail_of(d),
+        "description": d.get("description"),
+        "upload_date": d.get("upload_date"),
+        "width": d.get("width"),
+        "height": d.get("height"),
+        "view_count": d.get("view_count"),
+        "age_limit": d.get("age_limit"),
+        "availability": d.get("availability"),
+        "webpage_url": d.get("webpage_url") or (
+            f"https://www.youtube.com/watch?v={d['id']}" if d.get("id") else None),
+    }
+
+
+def search_entry(d: dict) -> dict:
+    return {
+        "id": d.get("id"),
+        "title": d.get("title"),
+        "channel": d.get("channel"),
+        "uploader": d.get("uploader"),
+        "duration": d.get("duration"),
+        "live_status": live_status_of(d),
+        "thumbnail": thumbnail_of(d),
+        "url": f"https://www.youtube.com/watch?v={d['id']}" if d.get("id") else d.get("url"),
+    }
+
+
+_cache: dict[str, tuple[float, dict]] = {}
+
+
+def cache_get(key: str) -> dict | None:
+    hit = _cache.get(key)
+    if hit and time.monotonic() - hit[0] < LOOKUP_CACHE_SECONDS:
+        return hit[1]
+    _cache.pop(key, None)
+    return None
+
+
+def cache_put(key: str, value: dict) -> None:
+    if len(_cache) > 2000:
+        cutoff = time.monotonic() - LOOKUP_CACHE_SECONDS
+        for k in [k for k, (t, _) in _cache.items() if t < cutoff]:
+            del _cache[k]
+    _cache[key] = (time.monotonic(), value)
+
+
+async def run_json(args: list[str], on_stage=None) -> dict:
+    """Run yt-dlp with -J; report "[extractor] ..." stage lines as they come;
+    return the parsed JSON or raise YtdlpError with yt-dlp's message."""
+    async with lookup_slots, runtime.ytdlp(*args) as proc:
+        assert proc.stdout
+        result, errors, tail = None, [], []
+
+        async def read():
+            nonlocal result
+            async for raw in proc.stdout:
+                line = raw.decode(errors="replace").rstrip()
+                if line.startswith("{"):
+                    result = json.loads(line)
+                elif line.startswith("ERROR:"):
+                    errors.append(line.removeprefix("ERROR:").strip())
+                elif line.startswith("[") and on_stage:
+                    await on_stage(line)
+                elif line:
+                    tail[:] = (tail + [line])[-5:]
+            await proc.wait()
+
+        try:
+            await asyncio.wait_for(read(), LOOKUP_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise YtdlpError(f"yt-dlp timed out after {LOOKUP_TIMEOUT:.0f}s "
+                             "(network or YouTube not responding)") from None
+        if result is None:
+            raise YtdlpError("\n".join(errors or tail or [f"yt-dlp exited {proc.returncode}"]))
+        return result
+
+
+def lookup_response(work, stream: bool, cache_key: str):
+    """Shared plumbing for /api/info and /api/search.
+
+    `work(on_stage)` does the lookup and returns the result dict. Without
+    stream, returns the result (or a JSON error with a matching HTTP status).
+    With stream, returns JSON Lines: {"type":"stage",...} lines, then one
+    {"type":"result",...} or {"type":"error",...} line.
+    """
+    cached = cache_get(cache_key)
+
+    if not stream:
+        async def plain():
+            if cached:
+                return {**cached, "cached": True}
+            try:
+                result = await work(None)
+            except Exception as e:  # noqa: BLE001
+                body = error_body(e)
+                return JSONResponse(body, status_code=ERROR_STATUS[body["error_type"]])
+            cache_put(cache_key, result)
+            return {**result, "cached": False}
+        return plain()
+
+    async def lines():
+        if cached:
+            yield json.dumps({"type": "result", "cached": True, **cached}) + "\n"
+            return
+        q: asyncio.Queue = asyncio.Queue()
+
+        async def on_stage(line: str):
+            await q.put({"type": "stage", "message": line})
+
+        async def runner():
+            try:
+                result = await work(on_stage)
+                cache_put(cache_key, result)
+                await q.put({"type": "result", "cached": False, **result})
+            except Exception as e:  # noqa: BLE001
+                await q.put({"type": "error", **error_body(e)})
+
+        if lookup_slots.locked():
+            yield json.dumps({"type": "stage", "message": "queued"}) + "\n"
+        task = asyncio.create_task(runner())
+        try:
+            while True:
+                try:
+                    item = await asyncio.wait_for(q.get(), 15)
+                except asyncio.TimeoutError:
+                    yield json.dumps({"type": "keepalive"}) + "\n"
+                    continue
+                yield json.dumps(item) + "\n"
+                if item["type"] in ("result", "error"):
+                    return
+        finally:
+            task.cancel()
+
+    async def streaming():
+        return StreamingResponse(lines(), media_type="application/x-ndjson",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return streaming()
+
+
+@app.get("/api/info")
+async def info(request: Request, url: str | None = None, vid: str | None = None,
+               stream: bool = False):
+    """Metadata for one video, without downloading it."""
+    check_auth(request)
+    url, _, _ = normalize(resolve_url(url, vid), None)
+
+    async def work(on_stage):
+        base = ["-J", "--no-quiet", "--no-playlist"]
+        try:
+            d = await run_json([*base, "--", url], on_stage)
+        except YtdlpError as e:
+            # Upcoming streams/premieres have no formats yet, which yt-dlp
+            # reports as an error; fetch their metadata anyway. (Not used
+            # always: it also turns "video unavailable" into a warning.)
+            if not UPCOMING_RE.search(str(e)):
+                raise
+            if on_stage:
+                await on_stage("[ytsucks] not started yet; fetching metadata without formats")
+            d = await run_json([*base, "--ignore-no-formats-error", "--", url], on_stage)
+        return info_shape(d)
+
+    return await lookup_response(work, stream, f"info:{video_id_of(url) or url}")
+
+
+@app.get("/api/search")
+async def search(request: Request, q: str, n: int = 10, exclude_live: bool = False,
+                 stream: bool = False):
+    """YouTube search. `exclude_live` drops live and upcoming streams."""
+    check_auth(request)
+    q = q.strip()
+    if not q:
+        raise HTTPException(400, "q must not be empty")
+    if not 1 <= n <= 50:
+        raise HTTPException(400, "n must be between 1 and 50")
+
+    async def work(on_stage):
+        d = await run_json(["--flat-playlist", "-J", "--no-quiet", f"ytsearch{n}:{q}"], on_stage)
+        results = [search_entry(e) for e in d.get("entries") or [] if e.get("id")]
+        if exclude_live:
+            results = [r for r in results if r["live_status"] not in ("is_live", "is_upcoming")]
+        return {"query": q, "results": results}
+
+    return await lookup_response(work, stream, f"search:{n}:{int(exclude_live)}:{q.lower()}")
 
 
 # --------------------------------------------------------- background loops
 
 
-async def run_update() -> None:
-    async with update_lock:
-        # Take every download slot so nothing runs mid-upgrade.
-        for _ in range(MAX_CONCURRENT):
-            await slots.acquire()
-        try:
-            log.info("update: starting")
-            proc = await asyncio.create_subprocess_exec(
-                sys.executable, str(HERE / "updater.py"), "run",
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-            assert proc.stdout
-            async for line in proc.stdout:
-                log.info(line.decode(errors="replace").rstrip())
-            await proc.wait()
-        finally:
-            for _ in range(MAX_CONCURRENT):
-                slots.release()
-
-
-async def provider_supervisor() -> None:
-    """Run the bgutil PO token server (on Deno) and restart it whenever it exits.
-    The updater restarts it by killing the PID in PROVIDER_PID_FILE."""
-    while True:
-        d = PROVIDER_CURRENT.resolve()
-        nm = d / "node_modules"
-        proc = await asyncio.create_subprocess_exec(
-            "deno", "run", "--allow-env", "--allow-net",
-            f"--allow-ffi={nm}", f"--allow-read={nm}",
-            str(d / "src" / "main.ts"), "--host", "127.0.0.1", "--port", "4416",
-            cwd=d, env={**os.environ, "DENO_DIR": str(d / ".deno"), "NO_COLOR": "1"},
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-        PROVIDER_PID_FILE.write_text(str(proc.pid))
-        assert proc.stdout
-        async for line in proc.stdout:
-            log.info("[pot-provider] %s", line.decode(errors="replace").rstrip())
-        rc = await proc.wait()
-        log.warning("PO token provider exited (%s); restarting", rc)
-        await asyncio.sleep(1)
-
-
 async def update_scheduler() -> None:
-    for _ in range(60):  # wait for the PO token provider to come up
-        if (await asyncio.to_thread(_ping_provider))["reachable"]:
-            break
-        await asyncio.sleep(1)
-    await run_update()
+    await asyncio.sleep(5)
+    await runtime.update()
     while True:
         now = dt.datetime.now()
         nxt = now.replace(hour=UPDATE_HOUR, minute=0, second=0, microsecond=0)
         if nxt <= now:
             nxt += dt.timedelta(days=1)
         await asyncio.sleep((nxt - now).total_seconds())
-        await run_update()
+        await runtime.update()
 
 
 async def cleanup_loop() -> None:
@@ -504,11 +679,14 @@ async def cleanup_loop() -> None:
 
 @app.on_event("startup")
 async def startup() -> None:
-    global slots, update_lock
+    global slots, lookup_slots, runtime
     slots = asyncio.Semaphore(MAX_CONCURRENT)
-    update_lock = asyncio.Lock()
+    lookup_slots = asyncio.Semaphore(LOOKUP_CONCURRENCY)
     DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    spawn(provider_supervisor())
+    jar = CookieJar(DATA / "config" / "cookies.txt", DATA / "tmp" / "cookies")
+    runtime = Runtime(jar, STATE_DIR)
+    log.info("toolchain: %r", runtime.active)
+    spawn(runtime.provider_port(runtime.active))  # warm up the provider
     spawn(update_scheduler())
     spawn(cleanup_loop())

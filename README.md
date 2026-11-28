@@ -27,72 +27,175 @@ Open `http://server:8080` and paste the token under **Settings & status**.
 ```
 tini
 └─ uvicorn (FastAPI app)                    :8080
-   ├─ bgutil PO token server on Deno        127.0.0.1:4416 (restarted if it dies)
-   ├─ yt-dlp (one process per download)     uses Deno for JS challenges, ffmpeg to merge
-   └─ updater.py (daily, and at startup)
+   ├─ runtime.py     one bgutil PO token server (on Deno) per live toolchain,
+   │                 on 127.0.0.1:4416+, restarted if it dies
+   ├─ yt-dlp         one process per download/lookup, on the active toolchain
+   ├─ toolchain.py   builds and tests new toolchains (daily, and at startup)
+   └─ cookies.py     gives each yt-dlp run a private copy of cookies.txt
 ```
 
-All data (downloads, update state, optional `config/cookies.txt`) lives in the
-`/data` volume.
+All data (downloads, updated toolchains, update state, optional
+`config/cookies.txt`) lives in the `/data` volume.
 
-## How updating works
+## How updating works (without downtime)
 
-The updater runs at startup, then daily at `UPDATE_HOUR`, or whenever you call
-`POST /api/update`. Downloads wait while it runs.
+All the tools yt-dlp uses make up a **toolchain**. It's a directory that never
+changes once it's built:
+- a venv with yt-dlp (nightly or stable), yt-dlp-ejs and the bgutil plugin;
+- the bgutil PO token server from the GitHub release with the **same version
+  as the plugin**, with its dependencies installed by Deno;
+- a Deno binary, downloaded and checked against its checksum;
+- ffmpeg/ffprobe from yt-dlp's static builds, checked against their checksum,
+  and replaced once the current build is older than `FFMPEG_MAX_AGE_DAYS`.
 
-| Component | How it's updated |
-|---|---|
-| yt-dlp (nightly or stable), yt-dlp-ejs | pip, inside the container |
-| bgutil plugin | pip |
-| bgutil provider server | downloads the GitHub release with the **same version as the plugin**, installs it with Deno, swaps it in and restarts it |
-| Deno | `deno upgrade`. The provider restarts on the new binary. |
-| ffmpeg | yt-dlp's static builds, with the checksum verified. Replaced once the installed build is older than `FFMPEG_MAX_AGE_DAYS`. |
+The image includes one toolchain. An update runs at startup, daily at
+`UPDATE_HOUR`, or when you call `POST /api/update`. Each update works like this:
 
-After updating, a self-test checks three things: the plugin and provider
-versions match, a real video downloads and merges, and the bgutil provider
-actually loaded. If the test fails, **everything** rolls back to the previous
-versions and the test runs again. If the old set fails too (usually YouTube
-changed something), the newest versions stay, because fixes arrive there first.
-The result is in `GET /api/status` and `/data/state/update.json`, with the full
-log in `/data/state/update.log`.
+1. **Stage.** Build a new toolchain in `/data/tools` from the newest versions,
+   alongside the active one. Components that haven't changed are shared, not
+   copied. If nothing changed, the new toolchain is discarded.
+2. **Test.** Start a second PO token server for it on another port, then run
+   a real download through it. The test checks that the plugin and server
+   versions match, that the video downloads and merges, and that the provider
+   was actually used.
+3. **Swap.** If the test passes, the new toolchain becomes active. Downloads,
+   info lookups and searches that start after that use it right away. Anything
+   still running on the old toolchain finishes there, and the old toolchain's
+   server stops when the last of those finishes.
 
-### Limits of a self-updating image
+A toolchain that fails the test is never used, unless the active one fails the
+same test too. That usually means YouTube changed something, so the newest
+toolchain is used, because fixes arrive there first.
 
-- **The base OS and Python aren't updated in place.** To get those patches, run
-  `docker build --pull -t ytsucks .` now and then, and recreate the container.
-- **Runtime updates live in the container, not the image.** If you recreate the
-  container, it starts from the versions baked into the image and catches up on
-  its first update about 30 seconds later. A plain `docker restart` keeps them.
+Nothing waits during an update. The only interruption left is restarting the
+container itself, which takes a few seconds. The active toolchain is stored on
+`/data`, so a restart or a recreated container picks up where it left off.
+
+`GET /api/status` shows the active toolchain, the running providers and the
+last result (`updated`, `up_to_date`, `rejected` or `failing`).
+`GET /api/status/update-log` has the full log of the last update.
+
+### Limits
+
+- **The base OS and Python of the image aren't updated in place.** To get those
+  patches, run `docker build --pull -t ytsucks .` now and then, and recreate the
+  container. If the Python version changes, older toolchains on `/data` stop
+  being used, and the new image's own toolchain takes over.
+
+## Cookies
+
+If `/data/config/cookies.txt` exists, every yt-dlp run gets a **private copy**
+of it. When a run finishes, only that run's changes (cookies it added, changed
+or removed) are merged back into the master file, which is replaced
+atomically. The lock only covers copying and merging, so yt-dlp runs still
+happen in parallel. Changes from concurrent runs are all kept; when two runs
+change the same cookie, the later merge wins. If a run leaves a malformed file,
+or the master is read-only, the master isn't touched. Cookie values are never
+logged.
 
 ## API
 
-Every endpoint except `/`, `/healthz` and
-`/api/status` needs `Authorization: Bearer <token>` or `?token=<token>`.
+Every endpoint except `/`, `/healthz` and `/api/status` needs
+`Authorization: Bearer <token>` or `?token=<token>`.
 
-Anywhere a `url` is accepted (query string or JSON body), you can pass the 11-character video ID as `vid` instead, for example `?vid=aqz-KE-bpKQ`. Responses include `video_id`. Their `id` field is the job ID.
+Anywhere a `url` is accepted (query string or JSON body), you can pass the
+11-character video ID as `vid` instead, for example `?vid=aqz-KE-bpKQ`.
 
-- `GET /api/video?url=…&quality=720[&download=true][&stream=true]` returns the
+### Downloads
+
+- `GET /api/video?vid=…&quality=720[&download=true][&stream=true]` returns the
   video's status. `download=true` starts or reuses a download. `stream=true`
   sends JSON Lines until it's `done` or `error`. Once it's done, `file_url`
-  says where to get the MP4.
+  says where to get the MP4. Responses include `video_id`. Their `id` field
+  is the job ID.
 - `GET /api/jobs/{id}/file` serves the MP4, named after the video title.
-- `POST /api/jobs` with `{"url", "quality"}` and `GET /api/jobs/{id}` manage jobs.
-- `GET /download?url=…` waits for the download, then returns the MP4 directly
+- `POST /api/jobs` with `{"vid"|"url", "quality"}` and `GET /api/jobs/{id}`
+  manage jobs.
+- `GET /download?vid=…` waits for the download, then returns the MP4 directly
   (for iOS Shortcuts and simple scripts).
-- `GET /api/status` shows versions, provider health and the last update.
-- `POST /api/update` updates now.
+
+`quality` can be `360`, `720`, `1080` (default), `1440`, `2160` or `best`.
+H.264/AAC is preferred. Failed jobs include an `error_type` (see below).
 
 ```bash
 curl -N -H "Authorization: Bearer $TOKEN" \
   "http://server:8080/api/video?vid=aqz-KE-bpKQ&quality=720&download=true&stream=true"
 ```
 
+### Info: `GET /api/info?vid=…[&stream=true]`
+
+Returns metadata without downloading anything (`yt-dlp -J`):
+
+```json
+{"id": "aqz-KE-bpKQ",
+ "title": "Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film",
+ "channel": "Blender",
+ "channel_id": "UCSMOQeBJ2RAnuFungnQOxLg", "uploader": "Blender", "duration": 635,
+ "live_status": "not_live", "thumbnail": "https://i.ytimg.com/vi/…",
+ "description": "…", "upload_date": "20141110", "width": 3840, "height": 2160,
+ "view_count": 23600443, "age_limit": 0, "availability": "public",
+ "webpage_url": "https://www.youtube.com/watch?v=aqz-KE-bpKQ", "cached": false}
+```
+
+`live_status` is `not_live`, `is_live`, `is_upcoming`, `was_live` or
+`post_live`. Upcoming streams and premieres still return their metadata.
+Results are cached for `LOOKUP_CACHE_SECONDS` (default 300).
+
+### Search: `GET /api/search?q=…[&n=10][&exclude_live=true][&stream=true]`
+
+`n` can be 1 to 50. `exclude_live=true` leaves out `is_live` and `is_upcoming`
+results.
+
+```json
+{"query": "big buck bunny", "cached": false, "results": [
+  {"id": "aqz-KE-bpKQ", "title": "Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film",
+   "channel": "Blender", "uploader": "Blender", "duration": 635, "live_status": "not_live",
+   "thumbnail": "https://i.ytimg.com/vi/…", "url": "https://www.youtube.com/watch?v=aqz-KE-bpKQ"}]}
+```
+
+`live_status` is `null` when YouTube doesn't report it for a result.
+
+### Streaming and errors (info and search)
+
+With `stream=true`, the response is JSON Lines. First come yt-dlp's progress
+messages, each as `{"type": "stage", "message": "[youtube] …: Downloading webpage"}`.
+`{"type": "keepalive"}` lines are sent every 15 s while nothing else happens.
+The last line is either `{"type": "result", "cached": …, …the same fields as
+above}` or `{"type": "error", "error_type": …, "error": …}`.
+
+Without `stream`, an error comes back as `{"error_type": …, "error": …}` with
+this HTTP status:
+
+| `error_type` | HTTP | Meaning |
+|---|---|---|
+| `unavailable` | 404 | removed, nonexistent, blocked, members-only |
+| `private` | 404 | private video |
+| `age_restricted` | 403 | needs an age-verified account (cookies) |
+| `sign_in_required` | 403 | "confirm you're not a bot" (use cookies or a proxy) |
+| `network` | 502 | network trouble, or a timeout after `LOOKUP_TIMEOUT` seconds |
+| `other` | 502 | anything else (the `error` text explains it) |
+
+The error type is worked out from yt-dlp's error message, which YouTube
+occasionally rewords.
+
+Info and search run up to `LOOKUP_CONCURRENCY` (default 4) at a time, separate
+from downloads (`MAX_CONCURRENT`), so they never wait behind a long download.
+
+### Admin
+
+- `GET /api/status` (no token needed) shows the active toolchain versions,
+  the running providers, whether an update is running, and the last result.
+- `GET /api/status/update-log` shows the full log of the last update.
+- `POST /api/update` runs an update now.
+
 ## Configuration
 
 Settings are environment variables (see `.env.example`): `API_TOKEN`, `TZ`,
 `UPDATE_HOUR`, `YTDLP_CHANNEL`, `RETENTION_HOURS`, `MAX_CONCURRENT`,
-`DEFAULT_QUALITY`, `YTDLP_PROXY` and `FFMPEG_MAX_AGE_DAYS`.
+`DEFAULT_QUALITY`, `YTDLP_PROXY`, `FFMPEG_MAX_AGE_DAYS`, `LOOKUP_CONCURRENCY`,
+`LOOKUP_CACHE_SECONDS` and `LOOKUP_TIMEOUT`.
 
 On a VPS or other datacenter IP, YouTube often demands sign-in. Set
 `YTDLP_PROXY`, or put a cookies file from a throwaway account in the volume:
-`docker cp cookies.txt ytsucks:/data/config/cookies.txt && docker restart ytsucks`.
+`docker cp cookies.txt ytsucks:/data/config/cookies.txt`. It's picked up on the next
+yt-dlp run, with no restart needed.

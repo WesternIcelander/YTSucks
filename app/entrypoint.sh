@@ -1,19 +1,18 @@
 #!/usr/bin/env bash
 # Writes the shared yt-dlp config (used by downloads and the self-test), then
-# starts the API. The API starts and supervises the PO token provider.
+# starts the API. The API runs the PO token provider(s) itself.
 set -euo pipefail
 
-mkdir -p "$DATA_DIR/downloads" "$DATA_DIR/state" "$DATA_DIR/config"
+mkdir -p "$DATA_DIR/downloads" "$DATA_DIR/state" "$DATA_DIR/config" "$DATA_DIR/tmp"
+rm -rf "$DATA_DIR/tmp/cookies"  # private cookie copies left by a crash
 
 conf=/etc/yt-dlp.conf
 {
-  echo '--extractor-args "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416"'
+  # The PO token provider port and the (private, per-run) cookie file are
+  # passed on each yt-dlp command line by the app, not set here.
   echo "--no-mtime"
   echo "--retries 5"
   echo "--fragment-retries 10"
-  if [ -f "$DATA_DIR/config/cookies.txt" ]; then
-    echo "--cookies $DATA_DIR/config/cookies.txt"
-  fi
   if [ -n "${YTDLP_PROXY:-}" ]; then
     echo "--proxy \"${YTDLP_PROXY}\""
   fi
