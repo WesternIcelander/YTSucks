@@ -116,6 +116,29 @@ class Runtime:
             self.users[tc.id] -= 1
             self._retire_if_idle(tc.id)
 
+    async def identify(self, urls: list[str]) -> list[dict]:
+        """Offline extractor + video ID for each URL (see identify.py). Uses the
+        active toolchain's yt_dlp but not its PO token provider."""
+        tc = self.active
+        self.users[tc.id] = self.users.get(tc.id, 0) + 1
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                str(tc.path / "venv" / "bin" / "python"), "-I", str(Path(__file__).with_name("identify.py")),
+                *urls, env=tc.env(), stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE)
+            try:
+                out, err = await asyncio.wait_for(proc.communicate(), 30)
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+            if proc.returncode != 0:
+                raise RuntimeError(f"identify failed: {err.decode(errors='replace')[-300:]}")
+            return json.loads(out)
+        finally:
+            self.users[tc.id] -= 1
+            self._retire_if_idle(tc.id)
+
     @contextlib.asynccontextmanager
     async def ytdlp(self, *args: str):
         """Run yt-dlp (stdout+stderr merged) on the active toolchain with a

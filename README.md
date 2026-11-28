@@ -1,6 +1,8 @@
 # YTSucks
 
-Paste a YouTube link, get an MP4. The API, yt-dlp, ffmpeg and the bgutil PO
+Paste a video link (YouTube, or any of the
+[~1,800 sites yt-dlp supports](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md)),
+get an MP4. The API, yt-dlp, ffmpeg and the bgutil PO
 token provider all run in one Docker image, and the image keeps them up to date
 itself. There's no sidecar, no compose stack and no host cron job.
 
@@ -158,17 +160,45 @@ Every endpoint except `/`, `/healthz` and `/api/status` needs
 `Authorization: Bearer <token>` or `?token=<token>`, unless the caller's IP is
 in an `allow` range (see [Access control](#access-control)).
 
-Anywhere a `url` is accepted (query string or JSON body), you can pass the
+`url` can be a link to any site yt-dlp supports. For YouTube, you can pass the
 11-character video ID as `vid` instead, for example `?vid=aqz-KE-bpKQ`.
+
+### Which video a link is
+
+Every download and info response says which video it's about:
+
+| field | example | |
+|---|---|---|
+| `extractor` | `"Youtube"`, `"Vimeo"`, `"TikTok"` | the yt-dlp extractor (site) |
+| `video_id` | `"aqz-KE-bpKQ"` | that site's ID for the video |
+| `canonical_url` | `"https://www.youtube.com/watch?v=aqz-KE-bpKQ"` | the video's clean link |
+
+Downloads are cached per extractor + video ID, so different links to the same
+video (`youtu.be/…`, `youtube.com/watch?v=…&t=30`, `x.com/…/status/…` and
+`twitter.com/…/status/…`, `player.vimeo.com/video/…` and `vimeo.com/…`) share
+one download. YTSucks reads the ID from the link itself where it can, without
+any network access. Some links don't contain one: short links such as
+`vm.tiktok.com/…`, sites that use names (SoundCloud), and pages handled by
+yt-dlp's generic extractor. For those the fields can be `null` until the video
+has been fetched once (by a download or `/api/info`); after that the link is
+remembered. `canonical_url` for sites other than YouTube is likewise only known
+once fetched.
+
+Links that point at a private, loopback or link-local address are refused,
+because yt-dlp's generic extractor would fetch them from inside your network.
+Set `ALLOW_PRIVATE_URLS=1` to allow them. (Only the link itself is checked, not
+where the site redirects.) A link that is only a playlist or channel gives
+its first video.
 
 ### Downloads
 
 - `GET /api/video?vid=…&quality=720[&download=true][&stream=true]` returns the
   video's status. `download=true` starts or reuses a download. `stream=true`
   sends JSON Lines until it's `done` or `error`. Once it's done, `file_url`
-  says where to get the MP4. Responses include `video_id`. Their `id` field
-  is the job ID.
-- `GET /api/jobs/{id}/file` serves the MP4, named after the video title.
+  says where to get the file. Their `id` field is the job ID.
+- `GET /api/jobs/{id}/file` serves the file, named after the video title. It
+  is an MP4, except for audio-only sources (SoundCloud and the like), which
+  keep their audio format (`.mp3`, `.m4a`, `.opus`…).
 - `POST /api/jobs` with `{"vid"|"url", "quality", "preferav1"}` and `GET /api/jobs/{id}`
   manage jobs.
 - `GET /download?vid=…` waits for the download, then returns the MP4 directly
@@ -191,10 +221,12 @@ curl -N -H "Authorization: Bearer $TOKEN" \
 
 ### Info: `GET /api/info?vid=…[&stream=true]`
 
-Returns metadata without downloading anything (`yt-dlp -J`):
+Returns metadata without downloading anything (`yt-dlp -J`), for any
+supported site. Fields a site doesn't provide are `null`.
 
 ```json
-{"id": "aqz-KE-bpKQ",
+{"id": "aqz-KE-bpKQ", "extractor": "Youtube", "video_id": "aqz-KE-bpKQ",
+ "canonical_url": "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
  "title": "Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film",
  "channel": "Blender",
  "channel_id": "UCSMOQeBJ2RAnuFungnQOxLg", "uploader": "Blender", "duration": 635,
@@ -205,6 +237,8 @@ Returns metadata without downloading anything (`yt-dlp -J`):
  "series": null, "season_number": null, "episode_number": null,
  "webpage_url": "https://www.youtube.com/watch?v=aqz-KE-bpKQ", "cached": false}
 ```
+
+`webpage_url` is the same as `canonical_url` and stays for older clients.
 
 `track`, `artist`, `artists` (a list), `album` and `release_year` are filled in
 for music uploads (YouTube Music and auto-generated "Topic" channels), and
@@ -217,12 +251,14 @@ Results are cached for `LOOKUP_CACHE_SECONDS` (default 300).
 
 ### Search: `GET /api/search?q=…[&n=10][&exclude_live=true][&stream=true]`
 
-`n` can be 1 to 50. `exclude_live=true` leaves out `is_live` and `is_upcoming`
+Searches YouTube. `n` can be 1 to 50. `exclude_live=true` leaves out `is_live` and `is_upcoming`
 results.
 
 ```json
 {"query": "big buck bunny", "cached": false, "results": [
-  {"id": "aqz-KE-bpKQ", "title": "Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film",
+  {"id": "aqz-KE-bpKQ", "extractor": "Youtube", "video_id": "aqz-KE-bpKQ",
+   "canonical_url": "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+   "title": "Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film",
    "channel": "Blender", "uploader": "Blender", "duration": 635, "live_status": "not_live",
    "thumbnail": "https://i.ytimg.com/vi/…",
    "thumbnails": [{"url": "https://i.ytimg.com/vi/…", "width": 360, "height": 202}, …],
@@ -246,10 +282,11 @@ this HTTP status:
 
 | `error_type` | HTTP | Meaning |
 |---|---|---|
-| `unavailable` | 404 | removed, nonexistent, blocked, members-only |
+| `unsupported` | 422 | yt-dlp doesn't recognise the link |
+| `unavailable` | 404 | removed, nonexistent, blocked, members-only, DRM-protected |
 | `private` | 404 | private video |
 | `age_restricted` | 403 | needs an age-verified account (cookies) |
-| `sign_in_required` | 403 | "confirm you're not a bot" (use cookies or a proxy) |
+| `sign_in_required` | 403 | "confirm you're not a bot", or the site needs a login (use cookies or a proxy) |
 | `network` | 502 | network trouble, or a timeout after `LOOKUP_TIMEOUT` seconds |
 | `other` | 502 | anything else (the `error` text explains it) |
 
@@ -271,7 +308,7 @@ from downloads (`MAX_CONCURRENT`), so they never wait behind a long download.
 Settings are environment variables (see `.env.example`): `API_TOKEN`, `ACCESS_FILE`, `TZ`,
 `UPDATE_HOUR`, `YTDLP_CHANNEL`, `RETENTION_HOURS`, `MAX_CONCURRENT`,
 `DEFAULT_QUALITY`, `YTDLP_PROXY`, `FFMPEG_MAX_AGE_DAYS`, `LOOKUP_CONCURRENCY`,
-`LOOKUP_CACHE_SECONDS` and `LOOKUP_TIMEOUT`.
+`LOOKUP_CACHE_SECONDS`, `LOOKUP_TIMEOUT` and `ALLOW_PRIVATE_URLS`.
 
 On a VPS or other datacenter IP, YouTube often demands sign-in. Set
 `YTDLP_PROXY`, or put a cookies file from a throwaway account in the volume:

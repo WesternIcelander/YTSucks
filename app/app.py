@@ -1,14 +1,17 @@
-"""YTSucks: paste a YouTube link, get an MP4."""
+"""YTSucks: paste a video link (YouTube or any site yt-dlp supports), get an MP4."""
 
 import asyncio
 import datetime as dt
+import hashlib
+import ipaddress
 import json
 import logging
+import mimetypes
 import os
 import re
 import time
 import uuid
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -38,6 +41,9 @@ YOUTUBE_RE = re.compile(
 )
 VIDEO_ID_FULL_RE = re.compile(r"[A-Za-z0-9_-]{11}")
 VIDEO_ID_RE = re.compile(r"(?:[?&]v=|youtu\.be/|/shorts/|/embed/|/live/|/v/)([A-Za-z0-9_-]{11})")
+# Off by default: yt-dlp's generic extractor will fetch any URL it is given,
+# so without this check an API caller could make the server probe your LAN.
+ALLOW_PRIVATE_URLS = os.environ.get("ALLOW_PRIVATE_URLS", "").lower() in ("1", "true", "yes")
 ACTIVE = ("queued", "downloading", "processing")
 HERE = Path(__file__).parent
 
@@ -49,8 +55,11 @@ class Job:
     url: str
     quality: str
     key: str
+    stem: str                       # file name (without extension) in DOWNLOAD_DIR
     preferav1: bool = False
-    video_id: str | None = None
+    extractor: str | None = None    # yt-dlp extractor, e.g. "Youtube", "Vimeo"
+    video_id: str | None = None     # that site's ID for the video
+    canonical_url: str | None = None
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     status: str = "queued"  # queued | downloading | processing | done | error
     progress: float = 0.0
@@ -64,7 +73,9 @@ class Job:
     def public(self) -> dict:
         return {
             "id": self.id,
+            "extractor": self.extractor,
             "video_id": self.video_id,
+            "canonical_url": self.canonical_url,
             "url": self.url,
             "quality": self.quality,
             "preferav1": self.preferav1,
@@ -78,7 +89,7 @@ class Job:
 
 
 jobs: dict[str, Job] = {}
-latest_by_key: dict[str, str] = {}  # "<videoid>_<quality>[_av1]" -> most recent job id
+latest_by_key: dict[str, str] = {}  # Target.key -> most recent job id
 slots: asyncio.Semaphore          # downloads
 lookup_slots: asyncio.Semaphore   # info + search, so they never wait behind downloads
 runtime: Runtime
@@ -107,12 +118,152 @@ def check_auth(request: Request) -> None:
         raise HTTPException(401, "Missing or wrong token")
 
 
+# ------------------------------------------------------------ identifying
+
+
+@dataclass
+class Identity:
+    extractor: str | None
+    video_id: str | None
+    canonical_url: str | None = None
+
+    @property
+    def base(self) -> str | None:
+        """Cache key for the video itself, or None if it isn't known yet."""
+        return f"{self.extractor}:{self.video_id}" if self.extractor and self.video_id else None
+
+
+# Learned from real extractions (downloads and /api/info): what a URL turned
+# out to be, and each video's canonical link. Lets short links and links
+# without an ID in them (resolved over the network once) match later.
+known_urls: dict[str, Identity] = {}
+known_videos: dict[str, Identity] = {}   # Identity.base -> full identity
+_offline: dict[str, Identity] = {}       # identify.py results
+
+
+def learn(url: str, d: dict) -> Identity | None:
+    """Record what yt-dlp reported for `url` (an -J result or META line)."""
+    if not d.get("extractor_key") or not d.get("id"):
+        return None
+    ident = Identity(d["extractor_key"], str(d["id"]), d.get("webpage_url") or None)
+    known_videos[ident.base] = ident
+    known_urls[url] = ident
+    if len(known_urls) > 20000:
+        known_urls.clear()
+    return ident
+
+
+async def identify(url: str) -> Identity:
+    """Extractor and video ID of a URL, without network access when possible."""
+    if YOUTUBE_RE.match(url) and (m := VIDEO_ID_RE.search(url)):
+        return Identity("Youtube", m.group(1), f"https://www.youtube.com/watch?v={m.group(1)}")
+    if url in known_urls:
+        return known_urls[url]
+    if url not in _offline:
+        try:
+            r = (await runtime.identify([url]))[0]
+            ident = Identity(r.get("extractor"), r.get("id"))
+        except Exception as e:  # noqa: BLE001
+            log.warning("identify %s: %s", url, e)
+            ident = Identity(None, None)
+        if len(_offline) > 20000:
+            _offline.clear()
+        _offline[url] = ident
+    ident = _offline[url]
+    known = known_videos.get(ident.base or "")
+    return known or ident
+
+
+async def check_destination(url: str) -> None:
+    """Refuse URLs pointing at loopback, private or link-local addresses."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        raise HTTPException(400, "Not a valid URL") from None
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise HTTPException(400, "Only http(s) links are supported")
+    if ALLOW_PRIVATE_URLS:
+        return
+    host = parts.hostname
+    try:
+        addrs = [ipaddress.ip_address(host.strip("[]"))]
+    except ValueError:
+        try:
+            infos = await asyncio.get_running_loop().getaddrinfo(host, None)
+        except OSError:
+            return  # doesn't resolve: yt-dlp will fail on its own
+        addrs = [ipaddress.ip_address(i[4][0].split("%")[0]) for i in infos]
+    for a in addrs:
+        if isinstance(a, ipaddress.IPv6Address) and a.ipv4_mapped:
+            a = a.ipv4_mapped
+        if not a.is_global:
+            raise HTTPException(400, "Links to private or local addresses are not allowed "
+                                     "(set ALLOW_PRIVATE_URLS=1 to permit them)")
+
+
+def resolve_url(url: str | None, vid: str | None) -> str:
+    """`vid` is a YouTube video ID shorthand; `url` is any link yt-dlp supports."""
+    if url and vid:
+        raise HTTPException(400, "Pass either url or vid, not both")
+    if vid:
+        if not VIDEO_ID_FULL_RE.fullmatch(vid.strip()):
+            raise HTTPException(400, "vid must be an 11-character YouTube video ID")
+        return f"https://www.youtube.com/watch?v={vid.strip()}"
+    if url and url.strip():
+        return url.strip()
+    raise HTTPException(400, "Pass url or vid")
+
+
+@dataclass
+class Target:
+    url: str
+    quality: str
+    preferav1: bool
+    ident: Identity
+
+    @property
+    def key(self) -> str:
+        base = self.ident.base or f"url:{self.url}"
+        return f"{base}|{self.quality}{'|av1' if self.preferav1 else ''}"
+
+    @property
+    def stem(self) -> str:
+        """A safe, stable file name for this key."""
+        if self.ident.base:
+            name = re.sub(r"[^A-Za-z0-9._-]", "_", f"{self.ident.extractor}-{self.ident.video_id}")
+        else:
+            name = "url-" + hashlib.sha256(self.url.encode()).hexdigest()[:20]
+        if len(name) > 100:
+            name = name[:60] + "-" + hashlib.sha256(name.encode()).hexdigest()[:16]
+        return f"{name}_{self.quality}{'_av1' if self.preferav1 else ''}"
+
+
+async def target(url: str, quality: str | None, preferav1: bool = False) -> Target:
+    """Validate a request and work out which video it's for."""
+    quality = (quality or DEFAULT_QUALITY).lower().removesuffix("p")
+    if quality not in QUALITIES:
+        raise HTTPException(400, f"quality must be one of {sorted(QUALITIES)}")
+    await check_destination(url)
+    return Target(url, quality, preferav1, await identify(url))
+
+
 # ----------------------------------------------------------------- download
 
 
-def safe_filename(title: str | None, fallback: str) -> str:
+def safe_filename(title: str | None, fallback: str, ext: str) -> str:
     name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", title or fallback).strip(" .")
-    return (name[:150] or fallback) + ".mp4"
+    return (name[:150] or fallback) + ext
+
+
+# Keep audio-only results (e.g. SoundCloud) in a fitting audio container;
+# everything else goes into MP4.
+REMUX_RULES = "mp3>mp3/m4a>m4a/aac>m4a/opus>opus/ogg>ogg/flac>flac/wav>wav/mp4"
+
+
+# The slim base image has no /etc/mime.types, so don't rely on mimetypes alone.
+MEDIA_TYPES = {".mp4": "video/mp4", ".m4a": "audio/mp4", ".mp3": "audio/mpeg",
+               ".opus": "audio/ogg", ".ogg": "audio/ogg", ".flac": "audio/flac",
+               ".wav": "audio/wav", ".webm": "video/webm", ".mkv": "video/x-matroska"}
 
 
 def download_args(job: Job) -> list[str]:
@@ -126,18 +277,20 @@ def download_args(job: Job) -> list[str]:
         f"res:{q},vcodec:{vcodec},acodec:m4a"
     return [
         "--no-playlist",
+        "--playlist-items", "1",   # a link that is only a playlist: first video
         "--newline",
         "--progress",
+        "--no-simulate",
         "-f", "bv*+ba/b",
         "-S", sort,
         "--merge-output-format", "mp4",
-        "--remux-video", "mp4",
-        "-o", str(DOWNLOAD_DIR / f"%(id)s_{q}{'_av1' if job.preferav1 else ''}.%(ext)s"),
+        "--remux-video", REMUX_RULES,
+        "-o", str(DOWNLOAD_DIR / f"{job.stem}.%(ext)s"),
         "--progress-template",
         "download:PROG %(progress.downloaded_bytes)s %(progress.total_bytes)s "
         "%(progress.total_bytes_estimate)s",
+        "--print", "video:META %(.{extractor_key,id,webpage_url,title})j",
         "--print", "after_move:FILE %(filepath)s",
-        "--print", "after_move:TITLE %(title)s",
         "--",
         job.url,
     ]
@@ -148,6 +301,20 @@ def _num(s: str) -> float | None:
         return float(s)
     except ValueError:
         return None
+
+
+def adopt_meta(job: Job, d: dict) -> None:
+    """yt-dlp told us what the video really is: fill in the job and index it
+    under its real key too, so other links to the same video find it."""
+    job.title = d.get("title") or job.title
+    ident = learn(job.url, d)
+    if not ident:
+        return
+    job.extractor, job.video_id = ident.extractor, ident.video_id
+    job.canonical_url = ident.canonical_url or job.canonical_url
+    real = Target(job.url, job.quality, job.preferav1, ident).key
+    if real != job.key and latest_by_key.get(real) not in jobs:
+        latest_by_key[real] = job.id
 
 
 async def run_job(job: Job) -> None:
@@ -173,19 +340,31 @@ async def run_job(job: Job) -> None:
                     job.progress = min((min(phase, 1) * 100 + pct) / 2, 99)
                     if phase >= 1 and pct >= 100:
                         job.status = "processing"
+                elif line.startswith("META "):
+                    try:
+                        adopt_meta(job, json.loads(line[5:]))
+                    except ValueError:
+                        pass
                 elif line.startswith("FILE "):
                     job.file = Path(line[5:])
                     job.status = "processing"
-                elif line.startswith("TITLE "):
-                    job.title = line[6:]
                 else:
                     tail = (tail + [line])[-15:]
             rc = await proc.wait()
 
         if rc == 0 and job.file and job.file.exists():
             job.status, job.progress = "done", 100
-            # Remember the title so it survives restarts.
-            job.file.with_suffix(".json").write_text(json.dumps({"title": job.title}))
+            # Remember what this file is so it survives restarts, under the
+            # name it was started with and under its real extractor + ID.
+            meta = json.dumps({
+                "file": job.file.name, "title": job.title, "extractor": job.extractor,
+                "video_id": job.video_id, "canonical_url": job.canonical_url})
+            stems = {job.stem}
+            if job.extractor and job.video_id:
+                stems.add(Target(job.url, job.quality, job.preferav1,
+                                 Identity(job.extractor, job.video_id)).stem)
+            for stem in stems:
+                (DOWNLOAD_DIR / f"{stem}.json").write_text(meta)
         else:
             errors = [l for l in tail if "ERROR" in l] or tail[-3:] or [f"yt-dlp exited {rc}"]
             raise YtdlpError("\n".join(errors))
@@ -197,72 +376,42 @@ async def run_job(job: Job) -> None:
         job.done.set()
 
 
-def resolve_url(url: str | None, vid: str | None) -> str:
-    """Accept either a full YouTube URL or a bare 11-character video ID."""
-    if vid and url:
-        raise HTTPException(400, "Pass either url or vid, not both")
-    if vid:
-        if not VIDEO_ID_FULL_RE.fullmatch(vid.strip()):
-            raise HTTPException(400, "vid must be an 11-character YouTube video ID")
-        return f"https://www.youtube.com/watch?v={vid.strip()}"
-    if url:
-        return url
-    raise HTTPException(400, "Pass url or vid")
-
-
-def normalize(url: str, quality: str | None,
-              preferav1: bool = False) -> tuple[str, str, str]:
-    """Validate input and return (url, quality, cache key)."""
-    url = url.strip()
-    quality = (quality or DEFAULT_QUALITY).lower().removesuffix("p")
-    if not YOUTUBE_RE.match(url):
-        raise HTTPException(400, "Only YouTube links are supported")
-    if quality not in QUALITIES:
-        raise HTTPException(400, f"quality must be one of {sorted(QUALITIES)}")
-    m = VIDEO_ID_RE.search(url)
-    key = f"{m.group(1) if m else url}_{quality}{'_av1' if preferav1 else ''}"
-    return url, quality, key
-
-
-def video_id_of(url: str) -> str | None:
-    m = VIDEO_ID_RE.search(url)
-    return m.group(1) if m else None
-
-
-def find_job(url: str, quality: str | None, preferav1: bool = False) -> Job | None:
+def find_job(t: Target) -> Job | None:
     """The usable job for this video+quality: in progress, finished with the file
     still on disk, or the last failure. Also adopts finished files left over from
     before a restart."""
-    url, quality, key = normalize(url, quality, preferav1)
-    job = jobs.get(latest_by_key.get(key, ""))
+    job = jobs.get(latest_by_key.get(t.key, ""))
     if job and (job.status != "done" or (job.file and job.file.exists())):
         return job
-    on_disk = DOWNLOAD_DIR / f"{key}.mp4"
-    if VIDEO_ID_RE.search(url) and on_disk.exists():
-        try:
-            title = json.loads(on_disk.with_suffix(".json").read_text()).get("title")
-        except (OSError, ValueError):
-            title = None
-        job = Job(url=url, quality=quality, key=key, preferav1=preferav1,
-                  status="done", progress=100,
-                  file=on_disk, title=title, video_id=video_id_of(url))
-        job.done.set()
-        jobs[job.id] = job
-        latest_by_key[key] = job.id
-        return job
-    return None
+    sidecar = DOWNLOAD_DIR / f"{t.stem}.json"
+    try:
+        meta = json.loads(sidecar.read_text())
+        on_disk = DOWNLOAD_DIR / Path(meta["file"]).name
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not on_disk.exists():
+        return None
+    job = Job(url=t.url, quality=t.quality, key=t.key, stem=t.stem, preferav1=t.preferav1,
+              status="done", progress=100, file=on_disk, title=meta.get("title"),
+              extractor=meta.get("extractor") or t.ident.extractor,
+              video_id=meta.get("video_id") or t.ident.video_id,
+              canonical_url=meta.get("canonical_url") or t.ident.canonical_url)
+    job.done.set()
+    jobs[job.id] = job
+    latest_by_key[t.key] = job.id
+    return job
 
 
-def new_job(url: str, quality: str | None, preferav1: bool = False) -> Job:
+def new_job(t: Target) -> Job:
     """Start a download, or reuse one that is running or already finished."""
-    existing = find_job(url, quality, preferav1)
+    existing = find_job(t)
     if existing and existing.status != "error":
         return existing
-    url, quality, key = normalize(url, quality, preferav1)
-    job = Job(url=url, quality=quality, key=key, preferav1=preferav1,
-              video_id=video_id_of(url))
+    job = Job(url=t.url, quality=t.quality, key=t.key, stem=t.stem, preferav1=t.preferav1,
+              extractor=t.ident.extractor, video_id=t.ident.video_id,
+              canonical_url=t.ident.canonical_url)
     jobs[job.id] = job
-    latest_by_key[key] = job.id
+    latest_by_key[t.key] = job.id
     spawn(run_job(job))
     return job
 
@@ -270,14 +419,17 @@ def new_job(url: str, quality: str | None, preferav1: bool = False) -> Job:
 def serve(job: Job) -> FileResponse:
     if job.status != "done" or not job.file or not job.file.exists():
         raise HTTPException(409 if job.status != "error" else 502, job.error or job.status)
-    for f in (job.file, job.file.with_suffix(".json")):  # postpone cleanup
+    for f in (job.file, DOWNLOAD_DIR / f"{job.stem}.json"):  # postpone cleanup
         if f.exists():
             f.touch()
-    name = safe_filename(job.title, job.file.stem)
-    ascii_name = name.encode("ascii", "ignore").decode().replace('"', "") or "video.mp4"
+    ext = job.file.suffix or ".mp4"
+    name = safe_filename(job.title, job.file.stem, ext)
+    ascii_name = name.encode("ascii", "ignore").decode().replace('"', "") or f"video{ext}"
     # Plain filename= for curl -J and old clients, filename*= for unicode titles.
     disposition = f"attachment; filename=\"{ascii_name}\"; filename*=utf-8''{quote(name)}"
-    return FileResponse(job.file, media_type="video/mp4",
+    media_type = (MEDIA_TYPES.get(ext.lower()) or mimetypes.guess_type(job.file.name)[0]
+                  or "application/octet-stream")
+    return FileResponse(job.file, media_type=media_type,
                         headers={"Content-Disposition": disposition})
 
 
@@ -304,7 +456,8 @@ async def healthz():
 @app.post("/api/jobs")
 async def create_job(body: JobRequest, request: Request):
     check_auth(request)
-    return new_job(resolve_url(body.url, body.vid), body.quality, body.preferav1).public()
+    return new_job(await target(resolve_url(body.url, body.vid), body.quality,
+                                body.preferav1)).public()
 
 
 @app.get("/api/jobs/{job_id}")
@@ -337,14 +490,14 @@ async def video_status(request: Request, url: str | None = None, vid: str | None
     When finished, `file_url` points to the endpoint that serves the MP4.
     """
     check_auth(request)
-    url = resolve_url(url, vid)
-    job = new_job(url, quality, preferav1) if download else find_job(url, quality, preferav1)
-    _, q, _ = normalize(url, quality, preferav1)
+    t = await target(resolve_url(url, vid), quality, preferav1)
+    job = new_job(t) if download else find_job(t)
 
     def snapshot() -> dict:
         if job is None:
-            return {"id": None, "video_id": video_id_of(url), "url": url,
-                    "quality": q, "preferav1": preferav1, "status": "not_downloaded",
+            return {"id": None, "extractor": t.ident.extractor, "video_id": t.ident.video_id,
+                    "canonical_url": t.ident.canonical_url, "url": t.url,
+                    "quality": t.quality, "preferav1": preferav1, "status": "not_downloaded",
                     "progress": 0, "title": None, "error": None, "file_url": None}
         return job.public()
 
@@ -379,7 +532,7 @@ async def download(request: Request, url: str | None = None, vid: str | None = N
     """One-shot: blocks until the MP4 is ready, then returns it. Handy for
     curl and iOS Shortcuts."""
     check_auth(request)
-    job = new_job(resolve_url(url, vid), quality, preferav1)
+    job = new_job(await target(resolve_url(url, vid), quality, preferav1))
     await job.done.wait()
     return serve(job)
 
@@ -420,19 +573,21 @@ class YtdlpError(Exception):
 
 # Checked in order; first match wins. Matched against yt-dlp's ERROR lines.
 ERROR_PATTERNS = [
+    ("unsupported", re.compile(r"unsupported url|is not a valid url|no suitable extractor", re.I)),
     ("age_restricted", re.compile(r"confirm your age|age[- ]restricted|inappropriate for some users", re.I)),
-    ("sign_in_required", re.compile(r"sign in to confirm|not a bot|sign in to|login required|cookies.*(needed|required)", re.I)),
+    ("sign_in_required", re.compile(r"sign in to confirm|not a bot|sign in to|login required|logged[- ]in|"
+                                    r"account credentials|cookies.*(needed|required)", re.I)),
     ("private", re.compile(r"private video|video is private", re.I)),
     ("unavailable", re.compile(r"unavailable|has been removed|no longer available|does not exist|"
                                r"terminated|copyright|members[- ]only|join this channel|"
-                               r"not available in your country|blocked it", re.I)),
+                               r"not available in your country|blocked it|drm protected|drm-protected", re.I)),
     ("network", re.compile(r"unable to download|timed out|connection|network is unreachable|"
                            r"name resolution|getaddrinfo|http error 5\d\d|ssl|"
                            r"temporary failure|remote end closed", re.I)),
 ]
 UPCOMING_RE = re.compile(r"live event will begin|premieres? in|will begin in|"
                          r"scheduled|has not started|starts in|upcoming", re.I)
-ERROR_STATUS = {"unavailable": 404, "private": 404, "age_restricted": 403,
+ERROR_STATUS = {"unsupported": 422, "unavailable": 404, "private": 404, "age_restricted": 403,
                 "sign_in_required": 403, "network": 502, "other": 502}
 
 
@@ -467,9 +622,20 @@ def live_status_of(d: dict) -> str | None:
     return s
 
 
+def canonical_url_of(d: dict) -> str | None:
+    if d.get("webpage_url"):
+        return d["webpage_url"]
+    if d.get("id") and d.get("extractor_key") in (None, "Youtube"):
+        return f"https://www.youtube.com/watch?v={d['id']}"
+    return None
+
+
 def info_shape(d: dict) -> dict:
     return {
         "id": d.get("id"),
+        "extractor": d.get("extractor_key"),
+        "video_id": d.get("id"),
+        "canonical_url": canonical_url_of(d),
         "title": d.get("title"),
         "channel": d.get("channel"),
         "channel_id": d.get("channel_id"),
@@ -494,14 +660,17 @@ def info_shape(d: dict) -> dict:
         "series": d.get("series"),
         "season_number": d.get("season_number"),
         "episode_number": d.get("episode_number"),
-        "webpage_url": d.get("webpage_url") or (
-            f"https://www.youtube.com/watch?v={d['id']}" if d.get("id") else None),
+        "webpage_url": canonical_url_of(d),  # same as canonical_url; kept for old clients
     }
 
 
 def search_entry(d: dict) -> dict:
+    url = f"https://www.youtube.com/watch?v={d['id']}" if d.get("id") else d.get("url")
     return {
         "id": d.get("id"),
+        "extractor": "Youtube",
+        "video_id": d.get("id"),
+        "canonical_url": url,
         "title": d.get("title"),
         "channel": d.get("channel"),
         "uploader": d.get("uploader"),
@@ -510,7 +679,7 @@ def search_entry(d: dict) -> dict:
         "thumbnail": thumbnail_of(d),
         "thumbnails": [{"url": t["url"], "width": t.get("width"), "height": t.get("height")}
                        for t in d.get("thumbnails") or [] if t.get("url")],
-        "url": f"https://www.youtube.com/watch?v={d['id']}" if d.get("id") else d.get("url"),
+        "url": url,
     }
 
 
@@ -558,7 +727,7 @@ async def run_json(args: list[str], on_stage=None) -> dict:
             await asyncio.wait_for(read(), LOOKUP_TIMEOUT)
         except asyncio.TimeoutError:
             raise YtdlpError(f"yt-dlp timed out after {LOOKUP_TIMEOUT:.0f}s "
-                             "(network or YouTube not responding)") from None
+                             "(network or the site not responding)") from None
         if result is None:
             raise YtdlpError("\n".join(errors or tail or [f"yt-dlp exited {proc.returncode}"]))
         return result
@@ -631,10 +800,13 @@ async def info(request: Request, url: str | None = None, vid: str | None = None,
                stream: bool = False):
     """Metadata for one video, without downloading it."""
     check_auth(request)
-    url, _, _ = normalize(resolve_url(url, vid), None)
+    url = resolve_url(url, vid)
+    await check_destination(url)
+    ident = await identify(url)
 
     async def work(on_stage):
-        base = ["-J", "--no-quiet", "--no-playlist"]
+        # A link that is only a playlist/channel: describe its first video.
+        base = ["-J", "--no-quiet", "--no-playlist", "--playlist-items", "1"]
         try:
             d = await run_json([*base, "--", url], on_stage)
         except YtdlpError as e:
@@ -646,9 +818,15 @@ async def info(request: Request, url: str | None = None, vid: str | None = None,
             if on_stage:
                 await on_stage("[ytsucks] not started yet; fetching metadata without formats")
             d = await run_json([*base, "--ignore-no-formats-error", "--", url], on_stage)
+        if d.get("_type") == "playlist":
+            entries = [e for e in d.get("entries") or [] if e]
+            if not entries:
+                raise YtdlpError("This link is a playlist with no videos")
+            d = entries[0]
+        learn(url, d)
         return info_shape(d)
 
-    return await lookup_response(work, stream, f"info:{video_id_of(url) or url}")
+    return await lookup_response(work, stream, f"info:{ident.base or url}")
 
 
 @app.get("/api/search")
