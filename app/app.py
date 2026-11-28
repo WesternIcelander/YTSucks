@@ -36,6 +36,7 @@ QUALITIES = {"360", "720", "1080", "1440", "2160", "best"}
 YOUTUBE_RE = re.compile(
     r"^https?://([a-z0-9-]+\.)*(youtube\.com|youtu\.be|youtube-nocookie\.com)/", re.I
 )
+VIDEO_ID_FULL_RE = re.compile(r"[A-Za-z0-9_-]{11}")
 VIDEO_ID_RE = re.compile(r"(?:[?&]v=|youtu\.be/|/shorts/|/embed/|/live/|/v/)([A-Za-z0-9_-]{11})")
 ACTIVE = ("queued", "downloading", "processing")
 HERE = Path(__file__).parent
@@ -48,6 +49,7 @@ class Job:
     url: str
     quality: str
     key: str
+    video_id: str | None = None
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     status: str = "queued"  # queued | downloading | processing | done | error
     progress: float = 0.0
@@ -60,6 +62,7 @@ class Job:
     def public(self) -> dict:
         return {
             "id": self.id,
+            "video_id": self.video_id,
             "url": self.url,
             "quality": self.quality,
             "status": self.status,
@@ -185,6 +188,19 @@ async def run_job(job: Job) -> None:
         job.done.set()
 
 
+def resolve_url(url: str | None, vid: str | None) -> str:
+    """Accept either a full YouTube URL or a bare 11-character video ID."""
+    if vid and url:
+        raise HTTPException(400, "Pass either url or vid, not both")
+    if vid:
+        if not VIDEO_ID_FULL_RE.fullmatch(vid.strip()):
+            raise HTTPException(400, "vid must be an 11-character YouTube video ID")
+        return f"https://www.youtube.com/watch?v={vid.strip()}"
+    if url:
+        return url
+    raise HTTPException(400, "Pass url or vid")
+
+
 def normalize(url: str, quality: str | None) -> tuple[str, str, str]:
     """Validate input and return (url, quality, cache key)."""
     url = url.strip()
@@ -196,6 +212,11 @@ def normalize(url: str, quality: str | None) -> tuple[str, str, str]:
     m = VIDEO_ID_RE.search(url)
     key = f"{m.group(1) if m else url}_{quality}"
     return url, quality, key
+
+
+def video_id_of(url: str) -> str | None:
+    m = VIDEO_ID_RE.search(url)
+    return m.group(1) if m else None
 
 
 def find_job(url: str, quality: str | None) -> Job | None:
@@ -213,7 +234,7 @@ def find_job(url: str, quality: str | None) -> Job | None:
         except (OSError, ValueError):
             title = None
         job = Job(url=url, quality=quality, key=key, status="done", progress=100,
-                  file=on_disk, title=title)
+                  file=on_disk, title=title, video_id=video_id_of(url))
         job.done.set()
         jobs[job.id] = job
         latest_by_key[key] = job.id
@@ -227,7 +248,7 @@ def new_job(url: str, quality: str | None) -> Job:
     if existing and existing.status != "error":
         return existing
     url, quality, key = normalize(url, quality)
-    job = Job(url=url, quality=quality, key=key)
+    job = Job(url=url, quality=quality, key=key, video_id=video_id_of(url))
     jobs[job.id] = job
     latest_by_key[key] = job.id
     spawn(run_job(job))
@@ -252,7 +273,8 @@ def serve(job: Job) -> FileResponse:
 
 
 class JobRequest(BaseModel):
-    url: str
+    url: str | None = None
+    vid: str | None = None
     quality: str | None = None
 
 
@@ -269,7 +291,7 @@ async def healthz():
 @app.post("/api/jobs")
 async def create_job(body: JobRequest, request: Request):
     check_auth(request)
-    return new_job(body.url, body.quality).public()
+    return new_job(resolve_url(body.url, body.vid), body.quality).public()
 
 
 @app.get("/api/jobs/{job_id}")
@@ -289,8 +311,9 @@ async def get_job_file(job_id: str, request: Request):
 
 
 @app.get("/api/video")
-async def video_status(url: str, request: Request, quality: str | None = None,
-                       download: bool = False, stream: bool = False):
+async def video_status(request: Request, url: str | None = None, vid: str | None = None,
+                       quality: str | None = None, download: bool = False,
+                       stream: bool = False):
     """Status of a video at a given quality.
 
     - download=true: start the download if it isn't done or already running.
@@ -301,12 +324,14 @@ async def video_status(url: str, request: Request, quality: str | None = None,
     When finished, `file_url` points to the endpoint that serves the MP4.
     """
     check_auth(request)
+    url = resolve_url(url, vid)
     job = new_job(url, quality) if download else find_job(url, quality)
     _, q, _ = normalize(url, quality)
 
     def snapshot() -> dict:
         if job is None:
-            return {"id": None, "url": url, "quality": q, "status": "not_downloaded",
+            return {"id": None, "video_id": video_id_of(url), "url": url,
+                    "quality": q, "status": "not_downloaded",
                     "progress": 0, "title": None, "error": None, "file_url": None}
         return job.public()
 
@@ -336,11 +361,12 @@ async def video_status(url: str, request: Request, quality: str | None = None,
 
 
 @app.get("/download")
-async def download(url: str, request: Request, quality: str | None = None):
+async def download(request: Request, url: str | None = None, vid: str | None = None,
+                   quality: str | None = None):
     """One-shot: blocks until the MP4 is ready, then returns it. Handy for
     curl and iOS Shortcuts."""
     check_auth(request)
-    job = new_job(url, quality)
+    job = new_job(resolve_url(url, vid), quality)
     await job.done.wait()
     return serve(job)
 

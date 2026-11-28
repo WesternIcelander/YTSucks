@@ -69,6 +69,8 @@ log in `/data/state/update.log`.
 Same as the multi-container version. Every endpoint except `/`, `/healthz` and
 `/api/status` needs `Authorization: Bearer <token>` or `?token=<token>`.
 
+Anywhere a `url` is accepted (query string or JSON body), you can pass the 11-character video ID as `vid` instead, for example `?vid=aqz-KE-bpKQ`. Responses include `video_id`. Their `id` field is the job ID.
+
 - `GET /api/video?url=…&quality=720[&download=true][&stream=true]` returns the
   video's status. `download=true` starts or reuses a download. `stream=true`
   sends JSON Lines until it's `done` or `error`. Once it's done, `file_url`
@@ -82,7 +84,7 @@ Same as the multi-container version. Every endpoint except `/`, `/healthz` and
 
 ```bash
 curl -N -H "Authorization: Bearer $TOKEN" \
-  "http://server:8080/api/video?url=https://youtu.be/aqz-KE-bpKQ&quality=720&download=true&stream=true"
+  "http://server:8080/api/video?vid=aqz-KE-bpKQ&quality=720&download=true&stream=true"
 ```
 
 ## Configuration
