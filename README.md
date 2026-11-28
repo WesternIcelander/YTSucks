@@ -1,4 +1,4 @@
-# YTSucks (single container)
+# YTSucks
 
 Paste a YouTube link, get an MP4. The API, yt-dlp, ffmpeg and the bgutil PO
 token provider all run in one Docker image, and the image keeps them up to date
@@ -66,7 +66,7 @@ log in `/data/state/update.log`.
 
 ## API
 
-Same as the multi-container version. Every endpoint except `/`, `/healthz` and
+Every endpoint except `/`, `/healthz` and
 `/api/status` needs `Authorization: Bearer <token>` or `?token=<token>`.
 
 Anywhere a `url` is accepted (query string or JSON body), you can pass the 11-character video ID as `vid` instead, for example `?vid=aqz-KE-bpKQ`. Responses include `video_id`. Their `id` field is the job ID.
