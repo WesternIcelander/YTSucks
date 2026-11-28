@@ -134,8 +134,13 @@ Returns metadata without downloading anything (`yt-dlp -J`):
  "live_status": "not_live", "thumbnail": "https://i.ytimg.com/vi/…",
  "description": "…", "upload_date": "20141110", "width": 3840, "height": 2160,
  "view_count": 23600443, "age_limit": 0, "availability": "public",
+ "track": null, "artist": null, "artists": null, "album": null, "release_year": null,
  "webpage_url": "https://www.youtube.com/watch?v=aqz-KE-bpKQ", "cached": false}
 ```
+
+`track`, `artist`, `artists` (a list), `album` and `release_year` are filled in
+for music uploads (YouTube Music and auto-generated "Topic" channels), and
+`null` otherwise.
 
 `live_status` is `not_live`, `is_live`, `is_upcoming`, `was_live` or
 `post_live`. Upcoming streams and premieres still return their metadata.
@@ -150,8 +155,12 @@ results.
 {"query": "big buck bunny", "cached": false, "results": [
   {"id": "aqz-KE-bpKQ", "title": "Big Buck Bunny 60fps 4K - Official Blender Foundation Short Film",
    "channel": "Blender", "uploader": "Blender", "duration": 635, "live_status": "not_live",
-   "thumbnail": "https://i.ytimg.com/vi/…", "url": "https://www.youtube.com/watch?v=aqz-KE-bpKQ"}]}
+   "thumbnail": "https://i.ytimg.com/vi/…",
+   "thumbnails": [{"url": "https://i.ytimg.com/vi/…", "width": 360, "height": 202}, …],
+   "url": "https://www.youtube.com/watch?v=aqz-KE-bpKQ"}]}
 ```
+
+`thumbnail` is the largest one. `thumbnails` lists every size yt-dlp reported.
 
 `live_status` is `null` when YouTube doesn't report it for a result.
 

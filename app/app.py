@@ -469,6 +469,12 @@ def info_shape(d: dict) -> dict:
         "view_count": d.get("view_count"),
         "age_limit": d.get("age_limit"),
         "availability": d.get("availability"),
+        # Music metadata (YouTube Music / auto-generated "Topic" uploads); null if absent.
+        "track": d.get("track"),
+        "artist": d.get("artist"),
+        "artists": d.get("artists"),
+        "album": d.get("album"),
+        "release_year": d.get("release_year"),
         "webpage_url": d.get("webpage_url") or (
             f"https://www.youtube.com/watch?v={d['id']}" if d.get("id") else None),
     }
@@ -483,6 +489,8 @@ def search_entry(d: dict) -> dict:
         "duration": d.get("duration"),
         "live_status": live_status_of(d),
         "thumbnail": thumbnail_of(d),
+        "thumbnails": [{"url": t["url"], "width": t.get("width"), "height": t.get("height")}
+                       for t in d.get("thumbnails") or [] if t.get("url")],
         "url": f"https://www.youtube.com/watch?v={d['id']}" if d.get("id") else d.get("url"),
     }
 
